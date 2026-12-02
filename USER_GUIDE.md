@@ -1,6 +1,10 @@
 # Ojon user guide
 
-Ojon provides a Rust command-line application and an optional native Kathamo desktop interface. It works with installed model conversion and inference tools.
+Ojon helps you make compatible AI models smaller, reuse compression recipes, compare results and edit supported model weights. Use the Windows desktop app, CLI or an agent that reads plans and receipts.
+
+[Quick start](#install) · [Choose a compression goal](#choose-a-compression-goal) · [GGUF](#automatic-quantization) · [Image and video](#image-and-video-quantization) · [Recipes](recipes/README.md) · [Weight editing](#apply-a-weight-delta-then-compress) · [Compare](#hardware-and-quality-checks) · [Uncensor](#uncensor-workflow) · [Merge](#merge-checkpoints)
+
+Start with the model you already have. If full precision cannot fit your machine, compare the smaller candidate against your working quantized model rather than assuming the full-precision original must be run.
 
 ## Model compatibility examples
 
@@ -12,6 +16,7 @@ Ojon provides source-first conversion workflows for supported language, vision-l
 | **FrogNano 4B (LLM)** | Separately edited BF16 model converted to Q4_K_M GGUF (2.78 GB) | Previous local quantized inference and small task comparison documented; the behavioral edit was **not** shown to reduce refusals |
 | **P-H3 Image** | BF16 safetensors to Q4_K GGUF: **40.47 GB to 11.62 GB (71.28% smaller)** | 532 tensors retained, 314 Q4_K tensors; output reopened and inspected; local image-generation and image-edit runs completed; matched BF16 visual parity not measured |
 | **MiniMax H3-Image** | Original BF16 40.23 GB; Ojon Q4 GGUF 11.87 GB, Q5 GGUF 13.91 GB, W4A8 safetensors 12.55 GB, W6A8 safetensors 17.37 GB | Local generated images and edits recorded for the quantized variants, with a matched-prompt comparison grid; original BF16 image baseline was not run in the same environment |
+| **RelayVSR x2** | Native INT8 5.163 GB to mixed W4A8/W6A8 3.775 GB; **26.88% smaller**, no BF16 download | 300 converted matrices, both generated 31 frames at 1280 × 720 on Intel Arc Pro B60; direct output SSIM 0.9897. [Exact precision map](recipes/relayvsr-x2-int8-balanced.json). Short test only; no universal speed or quality guarantee. |
 | **MiniMax H3 (video)** | W4A4/OrbitQuant component and NVFP4 checkpoint adapter commands plus ComfyUI video testing | A W4A8 MiniMax video was demonstrated using external weights; Ojon-origin quantized weights and a fully verified release still require their own conversion and playback checks |
 | **Multimodal VLMs** | GGUF quantization with optional vision-projector conversion plus llama.cpp multimodal parity hooks | Command paths available; each architecture, projector, runtime load and vision quality needs a model-specific test |
 
@@ -29,6 +34,12 @@ The command writes a quantized diffusion-model file, **not** its separate text e
 A successful format conversion proves that Ojon created and inspected an artifact; it does not, by itself, prove runtime loading, equal image/video quality, lower VRAM use or faster generation.
 
 ## Install
+
+### Windows package
+
+Download the [latest Windows x64 release](https://github.com/jony100200/Ojon/releases/latest), extract it, and open `ojon-gui.exe`. Run `Install Ojon.cmd` if you want a Start Menu shortcut. Use the CLI in the same directory, or add its installation folder to PATH. Ojon does not bundle model weights or automatically install external backends.
+
+### Build from source
 
 1. Install Rust and Cargo.
 2. Clone the repository and build the CLI.
@@ -51,6 +62,19 @@ cargo run --release --locked --bin ojon -- probe path/to/model.gguf --json
 ```
 
 These commands read model metadata without executing inference. For Hugging Face model directories, use `inspect-hf`.
+
+## Choose a compression goal
+
+| Your starting point | Suggested route |
+| --- | --- |
+| Full-precision GGUF | Automatic GGUF quantization; safest, balanced or smallest. |
+| Working quantized GGUF | Preview direct GGUF conversion using a compatible quantizer only if the format permits it; compare against your working source. Some formats require an original checkpoint. |
+| Compatible floating-point or native INT8 diffusion safetensors | Native W4A8/W6A8, an explicit mixed-precision map, or adaptive recompression. |
+| Extremely tight hardware budget | Consider a more aggressive supported precision, including model-specific W4A4/NVFP4 adapters where applicable. Verify loadability and quality first. |
+
+A recipe is specific to a model family or exact source, precision, and runtime. Ojon's native INT8 conversion streams bounded portions of weights and does not write a full-precision intermediate. You still need space for the new output plus any working data. A weight file that fits on disk may not fit in VRAM once loaded with activations, the encoder, VAE, or context cache.
+
+See [reusable recipes](recipes/README.md) for the exact RelayVSR map and other starting points. The CLI currently handles advanced precision-map workflows; a unified recipe browser is planned.
 
 ## Automatic quantization
 
@@ -130,7 +154,7 @@ cargo run --release --locked --bin ojon -- resource-plan path/to/model path/to/o
 
 Ojon can inspect resources and gather quality/runtime receipts using supported backends. Model-file inspection, successful conversion, runtime loading and actual task-quality preservation are separate checks.
 
-Compare size, loadability, accuracy on held-out tasks and generation speed against the original model before accepting an output.
+Compare size, loadability, accuracy on held-out tasks and generation speed against the original model before accepting an output. If the original full-precision checkpoint does not fit, use a working quantized model as the baseline. Record the same prompt or clip, seed, sampler, resolution, runtime settings and hardware; keep timing conditions comparable. For image/video results, inspect the same frames and motion as well as numerical agreement. A small weight error or a high similarity score does not establish universal quality preservation.
 
 ## Desktop UI
 
@@ -216,6 +240,17 @@ ojon w4a8-calibrate original.safetensors trace.json --max-l2 0.04 --refine-grid
 
 The trace JSON uses schema `ojon.linear_activation_trace.v1`, the original file's `source_sha256`, a `provenance` description and a `layers` object keyed by exact tensor names. Each layer contains a `samples` array with objects containing `group` and `input` (one finite nonzero vector matching the layer input width). Include representative groups of timesteps and modalities. Untraced layers retain their original precision. Save the returned precision map as above. Ojon does not capture runtime activations itself; this is a weight-only output estimate, not complete GPU or video quality validation.
 
+## Uncensor workflow
+
+For supported original floating-point GGUF models, use the desktop Uncensor page or the automatic CLI candidate evaluation. Provide representative paired calibration prompts, a separate refusal-probe suite and task suite, and the compatible local runtime tools. Keep the source unchanged. The bundled data is an example, not a universal quality test.
+
+```sh
+ojon uncensor-auto-plan model-f16.gguf output/ --refusal-suite data/refusal-probes.json --task-suite data/sanity-tasks.json --paired data/paired
+ojon uncensor-auto-run model-f16.gguf output/ --refusal-suite data/refusal-probes.json --task-suite data/sanity-tasks.json --paired data/paired --confirm
+```
+
+Choose an existing output directory and review the plan, required tools and options. Compare accepted or rejected candidates against the baseline on your own representative tasks. Successful compression does not imply a successful behavioral edit.
+
 ## Merge checkpoints
 
 Use original single-file BF16, F16 or F32 safetensors with matching tensor names, shapes and dtypes. Check structural compatibility first:
@@ -263,13 +298,8 @@ The CLI also exposes experimental model editing, optional image/video quantizati
 
 For MiniMax H3 conversion examples, see [MiniMax H3](docs/MINIMAX_H3.md). These adapters use external conversion tools and require model-specific runtime validation.
 
-## Development
+## More help
 
-```bash
-cargo fmt --all -- --check
-cargo check --locked --bin ojon
-cargo test --locked --lib --bin ojon
-cargo check --locked --features gui --bin ojon-gui
-```
+[Recipe guide](recipes/README.md) · [Public roadmap](ROADMAP.md) · [Download releases](https://github.com/jony100200/Ojon/releases)
 
 For bugs or reproducible compatibility problems, use [GitHub issues](https://github.com/jony100200/Ojon/issues).
