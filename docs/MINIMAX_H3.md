@@ -85,6 +85,56 @@ Both test commands accept --server http://127.0.0.1:8188, --python, --node-id, -
 
 Neither success status means the quantisation preserves video quality. For a fair comparison record the original checkpoint identifier/hash, exact component versions, runtime and converter versions, prompt, seed, guidance, sampler, steps, frame count, resolution, VAE versions and hardware. Compare motion, temporal coherence and details on matched prompts. If the original model cannot run, report **quality not compared**, not estimated parity.
 
+## Compare two generated videos
+
+For single-file checkpoints, run the same API workflow twice, changing only the denoiser. Freeze seed and settings, use matching hardware, runtime, text encoder, VAEs and source inputs. New receipts include checkpoint and output SHA256 hashes plus a submitted workflow hash with the selected denoiser identifier masked. The loader filename alone does not prove runtime checkpoint identity; check the actual registered file.
+
+Review the clips side by side and record scores from 0 (unusable) to 5 (excellent) with notes. Create a review JSON for each pair:
+
+~~~json
+{
+  "schema": "ojon.video_review.v1",
+  "reviewer": "your-reviewer-id",
+  "notes": "Describe the observed differences.",
+  "baseline_video_sha256": "<hash from baseline receipt>",
+  "candidate_video_sha256": "<hash from candidate receipt>",
+  "same_conditions_attested": true,
+  "runtime_checkpoint_identity_attested": true,
+  "critical_regression": false,
+  "baseline_scores": {"motion": 4, "temporal_coherence": 4},
+  "candidate_scores": {"motion": 4, "temporal_coherence": 4}
+}
+~~~
+
+Only set attestations after checking these conditions. For a paired acceptance run, create a separate JSON specification:
+
+~~~json
+{
+  "schema": "ojon.video_acceptance.v1",
+  "min_cases": 1,
+  "max_score_drop": 0.5,
+  "min_candidate_score": 3,
+  "require_audio": false,
+  "required_dimensions": ["motion", "temporal_coherence"],
+  "cases": [
+    {
+      "id": "example",
+      "baseline_receipt": "baseline.json",
+      "candidate_receipt": "candidate.json",
+      "review": "review.json"
+    }
+  ]
+}
+~~~
+
+Use additional matched prompts and seeds for a meaningful comparison. Review dimensions can include prompt_adherence, identity_consistency, motion, temporal_coherence, detail, anatomy, audio_quality and lip_sync. For audio cases require audio_quality; for dialogue include lip_sync. The above scores and thresholds are examples, not benchmark results.
+
+~~~sh
+python scripts/video_quality_acceptance.py acceptance.json
+~~~
+
+The gate verifies hashes, matching submitted graphs, distinct generation jobs, matching video metadata and successful FFmpeg video/audio decoding, then applies your supplied review thresholds. Exit 0 means the configured review gate passed; exit 1 means rejected or missing evidence. It does not independently authenticate reviews, guarantee visual parity, verify all runtime components, or promote a checkpoint. Re-run old receipts that lack hashes.
+
 ## Contributor verification
 
 ~~~sh

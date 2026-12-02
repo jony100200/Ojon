@@ -37,6 +37,9 @@ jobs:
       - name: Test MiniMax compressed video smoke protocol
         run: python -m unittest discover -s scripts -p "test_comfy_safetensors_video_smoke.py" -v
 
+      - name: Test video quality acceptance
+        run: python -m unittest discover -s scripts -p "test_video_quality_acceptance.py" -v
+
       - name: Test Rust backend and CLI
         run: cargo test --locked --lib --bin ojon
 

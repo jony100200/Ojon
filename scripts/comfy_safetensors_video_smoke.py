@@ -7,6 +7,7 @@ Never downloads weights or claims W4A4 numerics / source-model quality parity.
 """
 import argparse
 import copy
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -52,6 +53,24 @@ def request_json(server, endpoint, data=None):
     if len(body) > MAX_JSON:
         fail("ComfyUI response exceeds 8 MiB")
     return json.loads(body)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def workflow_digest(workflow, loader_id, runtime):
+    # Compare the submitted graph with only the selected model identifier masked.
+    normalized = copy.deepcopy(workflow)
+    field = "unet_name" if runtime == "safetensors" else "model_path"
+    normalized[loader_id]["inputs"][field] = "<checkpoint>"
+    return hashlib.sha256(json.dumps(normalized, sort_keys=True,
+                                     separators=(",", ":"), ensure_ascii=False,
+                                     allow_nan=False).encode("utf-8")).hexdigest()
 
 
 def inspect_checkpoint(path):
@@ -242,6 +261,8 @@ def run(args):
     }
     if not args.confirm:
         return plan
+    model_hash = sha256_file(model["path"]) if runtime == "safetensors" else None
+    graph_hash = workflow_digest(workflow, loader_id, runtime)
     if runtime == "safetensors":
         check_loader(server, model_name)
     else:
@@ -256,16 +277,25 @@ def run(args):
     while time.monotonic() - started < args.timeout:
         history = request_json(server, "/history/" + prompt_id)
         if prompt_id in history:
+            generation_seconds = round(time.monotonic() - started, 3)
             items = media_items(history[prompt_id], workflow, runtime)
             count = fetch_video(server, items[0], output)
             check = probe_video(output, args.ffprobe)
+            if model_hash is not None and sha256_file(model["path"]) != model_hash:
+                fail("checkpoint changed during video test")
             result = dict(plan)
             result.update({
                 "status": "VIDEO_DECODED_NOT_QUALITY_VERIFIED" if check["verified"]
                           else "VIDEO_SAVED_DECODE_UNVERIFIED",
                 "generation_verified": check["verified"], "video_bytes": count,
                 "video_probe": check, "prompt_id": prompt_id,
-                "elapsed_seconds": round(time.monotonic() - started, 3),
+                "elapsed_seconds": generation_seconds,
+                "elapsed_scope": "queue wait and execution observed by polling; excludes download, decoding and hashing",
+                "checkpoint_sha256": model_hash,
+                "video_sha256": sha256_file(output),
+                "matched_workflow_sha256": graph_hash,
+                "workflow_hash_scope": "submitted API graph with selected model identifier masked",
+                "runtime_checkpoint_identity_verified": False,
             })
             with receipt.open("x", encoding="utf-8") as handle:
                 json.dump(result, handle, indent=2)
