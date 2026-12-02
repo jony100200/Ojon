@@ -34,7 +34,7 @@ Smaller files do not automatically mean lower runtime VRAM, faster generation or
 
 ## What Ojon can do
 
-| Capability | Customer benefit |
+| Capability |  Benefits |
 | --- | --- |
 | **Quantize** | Reduce supported language, image and video model weights. |
 | **Recompress** | Make a compatible existing INT8 safetensors checkpoint smaller without starting from BF16. |
