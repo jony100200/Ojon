@@ -17,6 +17,10 @@ Local AI model compression, quantization and uncensoring by Kalponic Studio.
 
 </div>
 
+## Application preview
+
+![Ojon desktop workstation - home screen](assets/showcase/ojon-home.png)
+
 ## Why use Ojon?
 
 **Run more AI on the computer you already own.** Large AI models can demand more storage, RAM and VRAM than an ordinary computer has. A smaller compatible model may save you the cost of a new graphics card or SSD, while keeping the quality you need.
