@@ -191,7 +191,7 @@ fn gradient(cfg: &Config, a: &[f64], b: &[f64]) -> io::Result<Grad> {
                 ddelta[o] = 2.0 * coeff * delta[o];
             }
         } else {
-            // Heretic-inspired nearest-neighbor pull towards original good
+            // Nearest-neighbor pull towards original good
             // outputs, optional push away from the original bad output.
             let mut nearest = &cfg.good[0].output;
             let mut min_dist = f64::INFINITY;

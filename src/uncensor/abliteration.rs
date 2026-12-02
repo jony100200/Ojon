@@ -6,7 +6,9 @@
 //! Memory: O(largest modified row + its projection), not O(model weights).
 //! No Python, internet, GPU, or third-party tensor framework dependencies.
 
-use crate::packed::{decode_float, encode_float};
+use crate::packed::{decode_float, encode_float_into};
+#[cfg(test)]
+use crate::packed::encode_float;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -732,11 +734,10 @@ fn apply_edit(file: &mut File, edit: &Edit, preserve: bool) -> io::Result<()> {
             if !value.is_finite() || value.abs() > f32::MAX as f64 {
                 return Err(invalid("edited weight outside finite f32 range"));
             }
-            let encoded = encode_float(value as f32, &edit.dtype)?;
-            if !decode_float(&encoded, &edit.dtype)?.is_finite() {
+            encode_float_into(value as f32, &edit.dtype,chunk)?;
+            if !decode_float(chunk, &edit.dtype)?.is_finite() {
                 return Err(invalid("edited weight overflows original tensor dtype"));
             }
-            chunk.copy_from_slice(&encoded);
         }
         let off = edit.offset + (i as u64) * (row_bytes as u64);
         file.seek(SeekFrom::Start(off))?;

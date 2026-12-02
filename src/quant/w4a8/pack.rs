@@ -10,13 +10,23 @@ pub fn pack_row(codes: &[u8], bits: Bits, out: &mut [u8]) {
     }
     if bits == Bits::Six {
         for (b, quad) in codes.chunks_exact(4).enumerate() {
-            out[k / 2 + b] = quad.iter().enumerate().fold(0u8, |acc, (j, &c)| acc | (((c >> 4) & 0x3) << (2 * j)));
+            out[k / 2 + b] = quad
+                .iter()
+                .enumerate()
+                .fold(0u8, |acc, (j, &c)| acc | (((c >> 4) & 0x3) << (2 * j)));
         }
     }
 }
 
 pub fn unpack_row(packed: &[u8], k: usize, bits: Bits) -> Vec<u8> {
     let mut codes = vec![0u8; k];
+    unpack_row_into(packed, bits, &mut codes);
+    codes
+}
+
+/// Decode packed indices into caller-owned storage.
+pub(super) fn unpack_row_into(packed: &[u8], bits: Bits, codes: &mut [u8]) {
+    let k = codes.len();
     for c in 0..k {
         let byte = packed[c / 2];
         codes[c] = if c % 2 == 0 { byte & 0xF } else { byte >> 4 };
@@ -24,7 +34,6 @@ pub fn unpack_row(packed: &[u8], k: usize, bits: Bits) -> Vec<u8> {
             codes[c] |= ((packed[k / 2 + c / 4] >> (2 * (c % 4))) & 0x3) << 4;
         }
     }
-    codes
 }
 
 #[cfg(test)]

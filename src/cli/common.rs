@@ -103,6 +103,17 @@ Commands:
   ojon diffusion-parity --workflow <api-workflow.json> --reference-name <reference.gguf|safetensors> --candidate-name <candidate.gguf> [--node-id ID] [--server http://127.0.0.1:8188] [--receipt receipt.json] [--python python] [--min-psnr 30] [--pixel-tolerance N] [--timeout S] --confirm   Measured image parity: same fixed-seed ComfyUI workflow with reference and candidate weights, PSNR-gated
   ojon minimax-video-test-plan <safetensors-file|OrbitQuant-release-dir> <ComfyUI-api-workflow.json> <new-video.mp4> <new-receipt.json> [--runtime safetensors|orbitquant] [--server http://127.0.0.1:8188] [--ffprobe path]
   ojon minimax-video-test-run  <safetensors-file|OrbitQuant-release-dir> <ComfyUI-api-workflow.json> <new-video.mp4> <new-receipt.json> [same options] --confirm
+  ojon checkpoint-merge-search <search.json>   Bounded read-only recipe optimization
+  ojon checkpoint-merge-plan <recipe.json> <output.safetensors>   Read-only merge preflight
+  ojon checkpoint-merge-run  <recipe.json> <output.safetensors> --confirm
+  ojon checkpoint-compat <left.safetensors> <right.safetensors>   Read-only structural comparison
+  ojon video-delta-probe <activation.json>   CPU numerical reference, read-only
+  ojon w4a8-calibrate <original.safetensors> <trace.json> --max-l2 FLOAT [--refine-grid] [--profile h3|wan]
+  ojon w4a8-audit <original-or-int8.safetensors> --max-l2 FLOAT [--refine-grid] [--profile h3|wan]
+  ojon w4a8-adaptive <source.safetensors> <output.safetensors> --max-l2 FLOAT [--profile h3|wan] [--refine-grid] [--confirm]
+  ojon nested-int8-probe <source.safetensors> <tensor-name> [--rows N]
+  ojon w4a8-plan <original.safetensors> <output.safetensors> [--bits 4|6] [--profile h3|wan] [--precision-map FILE.json] [--refine-grid]
+  ojon w4a8-run  <original.safetensors> <output.safetensors> [same options] [--resume] --confirm
   ojon minimax-checkpoint-plan <original-MiniMax-H3.safetensors> <new-NVFP4.safetensors> [--converter ctq] [--device cpu|cuda|xpu|auto]
   ojon minimax-checkpoint-run  <original-MiniMax-H3.safetensors> <new-NVFP4.safetensors> [same options] --confirm
   ojon minimax-w4a4-plan <local-MiniMax-H3-Diffusers-dir> <new-artifact-dir> [--component fl2va|ref2va|text_encoder] [--device cuda|xpu|cpu|auto] [--python python]

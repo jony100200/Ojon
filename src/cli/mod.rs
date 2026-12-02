@@ -16,6 +16,7 @@ pub mod quant;
 pub mod three_d;
 pub mod uncensor;
 pub mod w4a8;
+pub mod checkpoint_merge;
 
 use std::env;
 use std::ffi::OsString;
@@ -60,6 +61,9 @@ pub fn run() -> io::Result<()> {
         return Ok(());
     }
     if gguf_tools::handle(cmd, &mut args)? {
+        return Ok(());
+    }
+    if checkpoint_merge::handle(cmd, &mut args)? {
         return Ok(());
     }
     if w4a8::handle(cmd, &mut args)? {

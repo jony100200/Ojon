@@ -1,23 +1,114 @@
-//! `w4a8-plan` / `w4a8-run`: floating safetensors -> comfy-kitchen W4A8 or W6A8 safetensors.
+//! Plan, audit, calibrate and convert floating-point or native INT8 safetensors.
 
 use crate::cli::common::{invalid, next_argument};
-use ojon_backend::quant::w4a8::{describe_plan, h3_default_layers, run, wan_default_layers, Bits, Request};
+use ojon_backend::quant::w4a8::convert::{
+    adaptive, audit_precision, describe_plan_with_refinement, run_with_options_cancellable,
+};
+use ojon_backend::quant::w4a8::{
+    h3_default_layers, wan_default_layers, Bits, PrecisionMap, Request,
+};
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 
-const HELP: &str = "w4a8-plan|w4a8-run <source.safetensors> <output.safetensors> [--bits 4|6] [--profile h3|wan] [--layers glob,glob] [--threads N] [--confirm]";
+const HELP: &str = "w4a8-plan|w4a8-run <source.safetensors> <output.safetensors> [--bits 4|6] [--profile h3|wan] [--layers glob,glob] [--threads N] [--precision-map FILE.json] [--refine-grid] [--resume] [--confirm]";
 
 pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<bool> {
-    if cmd != "w4a8-plan" && cmd != "w4a8-run" {
+    if cmd == "nested-int8-probe" {
+        let path = PathBuf::from(next_argument(&mut args, "INT8 safetensors")?);
+        let tensor = text(&mut args, "tensor name")?;
+        let mut rows = 64usize;
+        if let Some(opt) = args.next() {
+            if opt != "--rows" {
+                return Err(invalid("expected --rows N"));
+            }
+            rows = text(&mut args, "sample rows")?
+                .parse()
+                .map_err(|_| invalid("invalid row count"))?;
+        }
+        if args.next().is_some() {
+            return Err(invalid("unexpected nested probe arguments"));
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ojon_backend::quant::w4a8::nested_int8::probe(
+                &path, &tensor, rows
+            )?)?
+        );
+        return Ok(true);
+    }
+    if cmd == "video-delta-probe" {
+        use std::io::Read;
+        let path = PathBuf::from(next_argument(&mut args, "activation probe JSON")?);
+        if args.next().is_some() {
+            return Err(invalid("video-delta-probe expects one JSON path"));
+        }
+        let f = std::fs::File::open(path)?;
+        let limit = 16 * 1024 * 1024;
+        let mut raw = Vec::new();
+        f.take(limit + 1).read_to_end(&mut raw)?;
+        if raw.len() as u64 > limit {
+            return Err(invalid("activation JSON exceeds 16 MiB"));
+        }
+        let p: ojon_backend::quant::video_delta::Probe = serde_json::from_slice(&raw)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ojon_backend::quant::video_delta::probe(&p)?)?
+        );
+        return Ok(true);
+    }
+    if cmd == "checkpoint-compat" {
+        let a = PathBuf::from(next_argument(&mut args, "left checkpoint")?);
+        let b = PathBuf::from(next_argument(&mut args, "right checkpoint")?);
+        if args.next().is_some() {
+            return Err(invalid(
+                "checkpoint-compat expects exactly two safetensors paths",
+            ));
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ojon_backend::quant::w4a8::compatibility::audit(
+                &a, &b
+            )?)?
+        );
+        return Ok(true);
+    }
+    if cmd != "w4a8-plan"
+        && cmd != "w4a8-run"
+        && cmd != "w4a8-audit"
+        && cmd != "w4a8-calibrate"
+        && cmd != "w4a8-adaptive"
+    {
         return Ok(false);
     }
     let source = PathBuf::from(next_argument(&mut args, "source safetensors")?);
-    let output = PathBuf::from(next_argument(&mut args, "output safetensors")?);
-    let mut req = Request { source, output, bits: Bits::Four, layers: h3_default_layers(), threads: default_threads(), };
+    let trace_path = if cmd == "w4a8-calibrate" {
+        Some(PathBuf::from(next_argument(
+            &mut args,
+            "activation trace JSON",
+        )?))
+    } else {
+        None
+    };
+    let output = if cmd == "w4a8-audit" || cmd == "w4a8-calibrate" {
+        PathBuf::new()
+    } else {
+        PathBuf::from(next_argument(&mut args, "output safetensors")?)
+    };
+    let mut req = Request {
+        source,
+        output,
+        bits: Bits::Four,
+        layers: h3_default_layers(),
+        threads: default_threads(),
+    };
     let mut confirm = false;
+    let mut refine = false;
+    let mut resume = false;
+    let mut max_l2: Option<f64> = None;
     let mut profile = String::from("h3");
     let mut explicit_layers = None;
+    let mut policy = PrecisionMap::new();
     while let Some(opt) = args.next() {
         match opt.to_str() {
             Some("--bits") => {
@@ -28,10 +119,42 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
                 }
             }
             Some("--profile") => profile = text(&mut args, "h3 or wan")?,
-            Some("--layers") => explicit_layers = Some(text(&mut args, "comma-separated layer globs")?.split(',').map(|s| s.trim().to_owned()).collect()),
-            Some("--threads") => req.threads = text(&mut args, "thread count")?.parse().map_err(|_| invalid("--threads must be a number"))?,
+            Some("--layers") => {
+                explicit_layers = Some(
+                    text(&mut args, "comma-separated layer globs")?
+                        .split(',')
+                        .map(|s| s.trim().to_owned())
+                        .collect(),
+                )
+            }
+            Some("--threads") => {
+                req.threads = text(&mut args, "thread count")?
+                    .parse()
+                    .map_err(|_| invalid("--threads must be a number"))?
+            }
+            Some("--precision-map") => {
+                let path = PathBuf::from(next_argument(&mut args, "precision map JSON")?);
+                if std::fs::metadata(&path)?.len() > 4 * 1024 * 1024 {
+                    return Err(invalid("precision map exceeds 4 MiB"));
+                }
+                policy = serde_json::from_slice(&std::fs::read(path)?)?;
+            }
+            Some("--max-l2") => {
+                max_l2 = Some(
+                    text(&mut args, "weight relative L2 limit")?
+                        .parse()
+                        .map_err(|_| invalid("invalid --max-l2"))?,
+                )
+            }
+            Some("--refine-grid") => refine = true,
+            Some("--resume") => resume = true,
             Some("--confirm") => confirm = true,
-            _ => return Err(invalid(format!("unknown option {}; usage: {HELP}", opt.to_string_lossy()))),
+            _ => {
+                return Err(invalid(format!(
+                    "unknown option {}; usage: {HELP}",
+                    opt.to_string_lossy()
+                )))
+            }
         }
     }
     let defaults = match profile.as_str() {
@@ -40,22 +163,99 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
         other => return Err(invalid(format!("--profile must be h3 or wan, got {other}"))),
     };
     req.layers = explicit_layers.unwrap_or(defaults);
+    if cmd == "w4a8-calibrate" {
+        if confirm || !policy.is_empty() || req.bits != Bits::Four {
+            return Err(invalid("calibration compares both precisions; omit --confirm, --precision-map and --bits 6"));
+        }
+        let threshold = max_l2.ok_or_else(|| invalid("calibration requires explicit --max-l2"))?;
+        use ojon_backend::quant::w4a8::output_calibration::{calibrate, read_trace};
+        let trace = read_trace(&trace_path.unwrap())?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&calibrate(
+                &req,
+                &trace,
+                threshold,
+                refine,
+                |m| eprintln!("{m}")
+            )?)?
+        );
+        return Ok(true);
+    }
+    if cmd == "w4a8-audit" {
+        if confirm || !policy.is_empty() || req.bits != Bits::Four {
+            return Err(invalid(
+                "audit compares both precisions; omit --confirm, --precision-map and --bits 6",
+            ));
+        }
+        let threshold = max_l2.ok_or_else(|| invalid("audit requires explicit --max-l2"))?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&audit_precision(
+                &req,
+                threshold,
+                refine,
+                |m| eprintln!("{m}")
+            )?)?
+        );
+        return Ok(true);
+    }
+    if cmd == "w4a8-adaptive" {
+        if !policy.is_empty() || resume || req.bits != Bits::Four {
+            return Err(invalid(
+                "adaptive chooses precision itself; omit --precision-map, --resume and --bits 6",
+            ));
+        }
+        let threshold = max_l2.ok_or_else(|| invalid("adaptive requires explicit --max-l2"))?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&adaptive(
+                &req,
+                threshold,
+                refine,
+                confirm,
+                |m| eprintln!("{m}")
+            )?)?
+        );
+        return Ok(true);
+    }
+    if max_l2.is_some() {
+        return Err(invalid(
+            "--max-l2 only applies to w4a8-audit, w4a8-calibrate or w4a8-adaptive",
+        ));
+    }
     if cmd == "w4a8-plan" {
-        println!("{}", serde_json::to_string_pretty(&describe_plan(&req)?)?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&describe_plan_with_refinement(&req, &policy, refine)?)?
+        );
         return Ok(true);
     }
     if !confirm {
-        return Err(invalid("w4a8-run writes a new checkpoint and requires --confirm"));
+        return Err(invalid(
+            "w4a8-run writes a new checkpoint and requires --confirm",
+        ));
     }
-    let receipt = run(&req, |m| eprintln!("{m}"))?;
+    let receipt = run_with_options_cancellable(
+        &req,
+        &policy,
+        refine,
+        resume,
+        |m| eprintln!("{m}"),
+        || false,
+    )?;
     println!("{}", serde_json::to_string_pretty(&receipt)?);
     Ok(true)
 }
 
 fn text(args: &mut impl Iterator<Item = OsString>, what: &str) -> io::Result<String> {
-    next_argument(args, what)?.into_string().map_err(|_| invalid(format!("{what} must be UTF-8")))
+    next_argument(args, what)?
+        .into_string()
+        .map_err(|_| invalid(format!("{what} must be UTF-8")))
 }
 
 fn default_threads() -> usize {
-    std::thread::available_parallelism().map(|n| n.get().saturating_sub(2).max(1)).unwrap_or(4)
+    std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(2).max(1))
+        .unwrap_or(4)
 }

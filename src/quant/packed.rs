@@ -354,7 +354,7 @@ fn f16_f32(h: u16) -> f32 {
         sign | ((((exp as i32) - 15 + 127) as u32) << 23) | (frac << 13)
     })
 }
-fn f32_f16(v: f32) -> u16 {
+pub(crate) fn f32_f16(v: f32) -> u16 {
     let u = v.to_bits();
     let sign = ((u >> 16) & 0x8000) as u16;
     let e = ((u >> 23) & 255) as i32 - 127 + 15;
@@ -400,18 +400,25 @@ pub(crate) fn decode_float(buf: &[u8], dtype: &str) -> io::Result<f32> {
     }
     Ok(v)
 }
-pub(crate) fn encode_float(v: f32, dtype: &str) -> io::Result<Vec<u8>> {
-    Ok(match dtype {
-        "F32" => v.to_le_bytes().to_vec(),
-        "F16" => f32_f16(v).to_le_bytes().to_vec(),
-        "BF16" => {
-            let x = v.to_bits();
-            (((x + 0x7fff + ((x >> 16) & 1)) >> 16) as u16)
-                .to_le_bytes()
-                .to_vec()
+/// Write a scalar directly into caller-owned row storage, preserving the
+/// original rounding rules without allocating a temporary Vec per weight.
+pub(crate) fn encode_float_into(v:f32,dtype:&str,out:&mut[u8])->io::Result<()> {
+    match (dtype,out.len()) {
+        ("F32",4)=>out.copy_from_slice(&v.to_le_bytes()),
+        ("F16",2)=>out.copy_from_slice(&f32_f16(v).to_le_bytes()),
+        ("BF16",2)=>{
+            let x=v.to_bits();
+            out.copy_from_slice(&(((x.wrapping_add(0x7fff).wrapping_add((x>>16)&1))>>16) as u16).to_le_bytes());
         }
-        _ => return Err(bad("unsupported unpacked dtype")),
-    })
+        _=>return Err(bad("unsupported unpacked dtype or destination width")),
+    }
+    Ok(())
+}
+#[cfg(test)]
+pub(crate) fn encode_float(v:f32,dtype:&str)->io::Result<Vec<u8>>{
+    let mut out=vec![0;match dtype{"F32"=>4,"F16"|"BF16"=>2,_=>return Err(bad("unsupported unpacked dtype"))}];
+    encode_float_into(v,dtype,&mut out)?;
+    Ok(out)
 }
 fn pack_codes(codes: &[u8], bits: u8, out: &mut [u8]) {
     out.fill(0);
@@ -787,16 +794,16 @@ pub fn unpack(input: &Path, output: &Path) -> io::Result<PathBuf> {
                 read_at(&mut src, base + from + (row * rb) as u64, &mut q)?;
                 read_at(&mut src, base + so + (row * groups * 4) as u64, &mut sc)?;
                 read_at(&mut src, base + bo + (row * groups * 4) as u64, &mut bi)?;
-                for col in 0..cols {
-                    let g = col / group;
+                for g in 0..groups {
                     let scale = f32::from_le_bytes(sc[g * 4..g * 4 + 4].try_into().unwrap());
                     let bias = f32::from_le_bytes(bi[g * 4..g * 4 + 4].try_into().unwrap());
                     if !scale.is_finite() || scale <= 0.0 || !bias.is_finite() {
                         return Err(bad("bad packed scale/bias"));
                     }
-                    let value = bias + (unpack_code(&q, bits, col) as f32) * scale;
-                    let enc = encode_float(value, dtype)?;
-                    restored[col * w..(col + 1) * w].copy_from_slice(&enc);
+                    for col in g*group..((g+1)*group).min(cols) {
+                        let value = bias + (unpack_code(&q, bits, col) as f32) * scale;
+                        encode_float_into(value,dtype,&mut restored[col*w..(col+1)*w])?;
+                    }
                 }
                 write_at(
                     &mut dst,
@@ -901,6 +908,55 @@ mod tests {
             for (i, &code) in codes.iter().enumerate().take(4) {
                 assert_eq!(code, unpack_code(&buf, bits, i));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod scalar_storage_tests {
+    use super::*;
+    fn old(v:f32,dtype:&str)->Vec<u8>{
+        match dtype {
+            "F32"=>v.to_le_bytes().to_vec(),
+            "F16"=>f32_f16(v).to_le_bytes().to_vec(),
+            "BF16"=>{let x=v.to_bits();(((x+0x7fff+((x>>16)&1))>>16) as u16).to_le_bytes().to_vec()},
+            _=>unreachable!()
+        }
+    }
+    #[test]
+    fn scalar_writer_matches_legacy_rounding_and_avoids_heap_allocation(){
+        let mut seed=17u32;
+        let mut values=vec![0.,-0.,1.,-1.,f32::MIN_POSITIVE,f32::MAX,-f32::MAX,65504.,0.000000059604645];
+        for _ in 0..16384{
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v=f32::from_bits(seed);if v.is_finite(){values.push(v);}
+        }
+        for dtype in ["F32","F16","BF16"]{
+            let width=if dtype=="F32"{4}else{2};
+            let mut buf=[0u8;4];
+            for &v in &values{
+                encode_float_into(v,dtype,&mut buf[..width]).unwrap();
+                assert_eq!(&buf[..width],old(v,dtype));
+            }
+            assert!(encode_float_into(1.,dtype,&mut buf[..1]).is_err());
+            let mut before=Vec::new();let mut after=Vec::new();
+            let mut row=vec![0;values.len()*width];
+            for _ in 0..5{
+                let t=std::time::Instant::now();
+                for (&v,dst) in values.iter().zip(row.chunks_exact_mut(width)){
+                    let temp=std::hint::black_box(old(v,dtype));dst.copy_from_slice(&temp);
+                }
+                std::hint::black_box(&row);
+                before.push(t.elapsed().as_secs_f64()*1000.);
+                let t=std::time::Instant::now();
+                for (&v,dst) in values.iter().zip(row.chunks_exact_mut(width)){
+                    encode_float_into(v,dtype,dst).unwrap();
+                }
+                std::hint::black_box(&row);
+                after.push(t.elapsed().as_secs_f64()*1000.);
+            }
+            before.sort_by(f64::total_cmp);after.sort_by(f64::total_cmp);
+            println!("SCALAR_BENCH {dtype} values={} old_ms={:.4} new_ms={:.4}",values.len(),before[2],after[2]);
         }
     }
 }

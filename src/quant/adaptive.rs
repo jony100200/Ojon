@@ -412,7 +412,7 @@ pub fn allocate_bits_with_strategy(
             }
         }
         AllocationStrategy::LearnedRoleAware => {
-            // ShapeLearn / AutoScheme-inspired role & position-aware coordinate optimization
+            // Coordinate optimization weighted by tensor role and model position.
             let weights: Vec<f64> = scores
                 .iter()
                 .map(|t| {

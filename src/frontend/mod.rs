@@ -2,6 +2,8 @@
 //! Business logic lives in ojon_backend; this module owns the user interface.
 //! Cargo exposes the GUI through a minimal src/bin/ launcher.
 
+mod job_events;
+mod model_library;
 mod look;
 mod screens;
 mod workstation;

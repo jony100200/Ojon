@@ -1,7 +1,7 @@
 //! EchoMimicV3-Flash Rust-only checkpoint inspection and weight quantisation.
 //! This creates data artifacts, not a tested inference/runtime format.
 use crate::models::weight_patch::{read_safetensors_header, TensorLoc};
-use crate::quant::packed::{decode_float, encode_float};
+use crate::quant::packed::{decode_float, encode_float_into};
 use crate::quant::w4a8::st_writer::{header, Entry};
 use pytorch_reader::PytorchReader;
 use serde_json::{json, Map, Value};
@@ -342,7 +342,7 @@ pub fn decode_packed_row(
     if packed.len() != expected {
         return Err(bad("packed Echo row byte length mismatch"));
     }
-    let mut out = Vec::with_capacity(cols.checked_mul(width).ok_or_else(|| bad("decoded row size overflow"))?);
+    let mut out = vec![0;cols.checked_mul(width).ok_or_else(|| bad("decoded row size overflow"))?];
     for c in 0..cols {
         let q = if bits == Bits::Eight {
             packed[c] as i8
@@ -350,7 +350,7 @@ pub fn decode_packed_row(
             let nibble = if c % 2 == 0 { packed[c / 2] & 15 } else { packed[c / 2] >> 4 };
             ((nibble as i8) << 4) >> 4
         };
-        out.extend_from_slice(&encode_float(q as f32 * scale, target_dtype)?);
+        encode_float_into(q as f32 * scale,target_dtype,&mut out[c*width..(c+1)*width])?;
     }
     Ok(out)
 }

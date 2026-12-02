@@ -16,7 +16,9 @@
 //! says nothing about model quality: the receipt status is
 //! `PATCH_WRITTEN_NOT_EVALUATED` until an evaluation gate runs.
 
-use crate::packed::{decode_float, encode_float};
+use crate::packed::{decode_float, encode_float_into};
+#[cfg(test)]
+use crate::packed::encode_float;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,11 +79,11 @@ impl TensorLoc {
 
 /// Parse a safetensors header with bounds and overlap checks.
 pub fn read_safetensors_header(path: &Path) -> io::Result<BTreeMap<String, TensorLoc>> {
-    let len = fs::metadata(path)?.len();
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
     if len < 10 {
         return Err(corrupt(format!("truncated safetensors file {}", path.display())));
     }
-    let mut f = File::open(path)?;
     let mut prefix = [0u8; 8];
     f.read_exact(&mut prefix)?;
     let hlen = u64::from_le_bytes(prefix);
@@ -95,7 +97,7 @@ pub fn read_safetensors_header(path: &Path) -> io::Result<BTreeMap<String, Tenso
     let base = 8 + hlen;
     let payload = len - base;
     let mut out = BTreeMap::new();
-    let mut spans = Vec::new();
+    let mut spans = Vec::with_capacity(root.len());
     for (name, v) in root {
         if name == "__metadata__" {
             continue;
@@ -121,7 +123,7 @@ pub fn read_safetensors_header(path: &Path) -> io::Result<BTreeMap<String, Tenso
         }
         if let Ok(w) = width(&dtype) {
             let elems = shape.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d as u64)).ok_or_else(|| corrupt("shape overflow"))?;
-            if elems * w as u64 != b - a {
+            if elems.checked_mul(w as u64) != Some(b - a) {
                 return Err(corrupt(format!("tensor {name} size does not match shape and dtype")));
             }
         }
@@ -145,38 +147,66 @@ fn read_json(path: &Path) -> io::Result<(Value, Vec<u8>)> {
     Ok((v, bytes))
 }
 
-pub fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut f = File::open(path)?;
+const HASH_CHUNK: usize = 8 << 20;
+
+fn hash_range(reader: &mut impl Read, mut bytes: u64, buf: &mut Vec<u8>) -> io::Result<String> {
     let mut h = Sha256::new();
-    let mut buf = vec![0u8; 8 << 20];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
+    let capacity = bytes.min(HASH_CHUNK as u64) as usize;
+    buf.resize(capacity, 0);
+    while bytes > 0 {
+        let n = bytes.min(buf.len() as u64) as usize;
+        reader.read_exact(&mut buf[..n])?;
         h.update(&buf[..n]);
+        bytes -= n as u64;
     }
     Ok(hex(&h.finalize()))
+}
+
+fn hash_file(path: &Path, buf: &mut Vec<u8>) -> io::Result<String> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    let hash = hash_range(&mut f, len, buf)?;
+    // A concurrent append must not silently escape the file hash.
+    if f.read(&mut [0u8; 1])? != 0 || f.metadata()?.len() != len {
+        return Err(corrupt("file length changed during hashing"));
+    }
+    Ok(hash)
+}
+
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    hash_file(path, &mut Vec::new())
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn hash_tensor(f: &mut File, loc: &TensorLoc, buf: &mut Vec<u8>) -> io::Result<String> {
+    f.seek(SeekFrom::Start(loc.offset))?;
+    hash_range(f, loc.bytes, buf)
+}
+
 /// SHA-256 of one tensor's raw payload bytes (streamed).
 pub fn sha256_tensor(loc: &TensorLoc) -> io::Result<String> {
-    let mut f = File::open(&loc.file)?;
-    f.seek(SeekFrom::Start(loc.offset))?;
-    let mut h = Sha256::new();
-    let mut left = loc.bytes;
-    let mut buf = vec![0u8; 8 << 20];
-    while left > 0 {
-        let n = left.min(buf.len() as u64) as usize;
-        f.read_exact(&mut buf[..n])?;
-        h.update(&buf[..n]);
-        left -= n as u64;
+    hash_tensor(&mut File::open(&loc.file)?, loc, &mut Vec::new())
+}
+
+/// Cache exactly one shard for the duration of a verification or rollback.
+/// No global state or persistent metadata cache that could go stale across jobs.
+#[derive(Default)]
+struct ShardCatalog {
+    path: PathBuf,
+    tensors: BTreeMap<String, TensorLoc>,
+}
+
+impl ShardCatalog {
+    fn get(&mut self, path: &Path, name: &str) -> io::Result<&TensorLoc> {
+        if self.path != path {
+            self.tensors = read_safetensors_header(path)?;
+            self.path = path.to_path_buf();
+        }
+        self.tensors.get(name).ok_or_else(|| corrupt(format!("{name} missing from output")))
     }
-    Ok(hex(&h.finalize()))
 }
 
 /// Map every tensor name in a model folder to its location (index-aware).
@@ -432,6 +462,7 @@ fn apply_one(stage: &mut File, edit: &PlannedEdit, delta_file: &mut File, rollba
     let mut vals = vec![0f64; cols];
     let mut dvals = vec![0f64; cols];
     let mut dbuf = Vec::new();
+    let mut arow = vec![0f64; match &edit.delta {DeltaKind::LowRank{rank,..}=>*rank,DeltaKind::Full(_)=>0}];
     let mut st = EditStats { source_sha256: String::new(), output_sha256: String::new(), elements: (rows * cols) as u64,
                              elements_changed: 0, max_abs_change: 0.0, sum_sq_change: 0.0, sum_sq_source: 0.0 };
     for i in 0..rows {
@@ -446,7 +477,6 @@ fn apply_one(stage: &mut File, edit: &PlannedEdit, delta_file: &mut File, rollba
         match &edit.delta {
             DeltaKind::Full(d) => read_f64_row(delta_file, d, i, cols, &mut dbuf, &mut dvals)?,
             DeltaKind::LowRank { a, rank, .. } => {
-                let mut arow = vec![0f64; *rank];
                 read_f64_row(delta_file, a, i, *rank, &mut dbuf, &mut arow)?;
                 let bf = b_factor.as_ref().expect("low-rank B loaded");
                 dvals.fill(0.0);
@@ -464,8 +494,8 @@ fn apply_one(stage: &mut File, edit: &PlannedEdit, delta_file: &mut File, rollba
             if !new.is_finite() || new.abs() > f32::MAX as f64 {
                 return Err(invalid(format!("patched value of {} is not finite", edit.tensor)));
             }
-            let enc = encode_float(new as f32, &edit.target.dtype)?;
-            let stored = f64::from(decode_float(&enc, &edit.target.dtype)?);
+            encode_float_into(new as f32, &edit.target.dtype,chunk)?;
+            let stored = f64::from(decode_float(chunk, &edit.target.dtype)?);
             let change = stored - v;
             if change != 0.0 {
                 st.elements_changed += 1;
@@ -473,7 +503,6 @@ fn apply_one(stage: &mut File, edit: &PlannedEdit, delta_file: &mut File, rollba
             st.max_abs_change = st.max_abs_change.max(change.abs());
             st.sum_sq_change += change * change;
             st.sum_sq_source += v * v;
-            chunk.copy_from_slice(&enc);
         }
         out_h.update(&raw);
         stage.seek(SeekFrom::Start(off))?;
@@ -551,15 +580,16 @@ pub fn run_weight_patch(plan: &PatchPlan, mut log: impl FnMut(&str)) -> io::Resu
     rb.flush()?;
     rb.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     // The original must still be byte-identical where we read it.
+    let mut hash_buf = Vec::new();
     for (e, out) in plan.edits.iter().zip(&edits_out) {
-        if sha256_tensor(&e.target)? != out["source_sha256"].as_str().unwrap_or_default() {
+        if hash_tensor(&mut File::open(&e.target.file)?, &e.target, &mut hash_buf)? != out["source_sha256"].as_str().unwrap_or_default() {
             return Err(corrupt(format!("source tensor {} changed during the patch", e.tensor)));
         }
     }
     let mut files = Vec::new();
     for f in plan.files.iter().map(PathBuf::as_path).chain([Path::new(ROLLBACK_FILE)]) {
         let p = stage.0.join(f);
-        files.push(json!({"file": f.to_string_lossy(), "bytes": fs::metadata(&p)?.len(), "sha256": sha256_file(&p)?}));
+        files.push(json!({"file": f.to_string_lossy(), "bytes": fs::metadata(&p)?.len(), "sha256": hash_file(&p, &mut hash_buf)?}));
     }
     let receipt = json!({
         "schema": RECEIPT_SCHEMA,
@@ -591,9 +621,11 @@ fn load_receipt(dir: &Path) -> io::Result<Value> {
 pub fn verify_weight_patch(dir: &Path) -> io::Result<Value> {
     let r = load_receipt(dir)?;
     let mut bad = Vec::new();
+    let mut hash_buf = Vec::new();
+    let mut catalog = ShardCatalog::default();
     for f in r["files"].as_array().ok_or_else(|| corrupt("receipt without files"))? {
         let name = f["file"].as_str().unwrap_or_default();
-        let got = sha256_file(&dir.join(name))?;
+        let got = hash_file(&dir.join(name), &mut hash_buf)?;
         if Some(got.as_str()) != f["sha256"].as_str() {
             bad.push(json!({"file": name, "expected": f["sha256"], "found": got}));
         }
@@ -601,8 +633,8 @@ pub fn verify_weight_patch(dir: &Path) -> io::Result<Value> {
     for e in r["edits"].as_array().ok_or_else(|| corrupt("receipt without edits"))? {
         let shard = dir.join(e["shard"].as_str().unwrap_or_default());
         let name = e["tensor"].as_str().unwrap_or_default();
-        let loc = read_safetensors_header(&shard)?.remove(name).ok_or_else(|| corrupt(format!("{name} missing from output")))?;
-        let got = sha256_tensor(&loc)?;
+        let loc = catalog.get(&shard, name)?;
+        let got = hash_tensor(&mut File::open(&shard)?, loc, &mut hash_buf)?;
         if Some(got.as_str()) != e["output_sha256"].as_str() {
             bad.push(json!({"tensor": name, "expected": e["output_sha256"], "found": got}));
         }
@@ -630,16 +662,19 @@ pub fn rollback_weight_patch(dir: &Path, output: &Path) -> io::Result<Value> {
         }
     }
     let mut restored = Vec::new();
-    let mut buf = vec![0u8; 8 << 20];
+    let mut catalog = ShardCatalog::default();
+    let mut fi = File::open(dir.join(ROLLBACK_FILE))?;
+    let mut buf = vec![0u8; HASH_CHUNK];
+    let mut hash_buf = Vec::new();
     for e in r["edits"].as_array().ok_or_else(|| corrupt("receipt without edits"))? {
         let name = e["tensor"].as_str().unwrap_or_default();
         let shard = stage.0.join(e["shard"].as_str().unwrap_or_default());
-        let dst = read_safetensors_header(&shard)?.remove(name).ok_or_else(|| corrupt(format!("{name} missing")))?;
+        let dst = catalog.get(&shard, name)?;
         let src = originals.get(name).ok_or_else(|| corrupt(format!("{name} missing from rollback file")))?;
         if src.bytes != dst.bytes {
             return Err(corrupt(format!("rollback size mismatch for {name}")));
         }
-        let (mut fi, mut fo) = (File::open(&src.file)?, OpenOptions::new().write(true).open(&shard)?);
+        let mut fo = OpenOptions::new().read(true).write(true).open(&shard)?;
         fi.seek(SeekFrom::Start(src.offset))?;
         fo.seek(SeekFrom::Start(dst.offset))?;
         let mut left = src.bytes;
@@ -650,7 +685,7 @@ pub fn rollback_weight_patch(dir: &Path, output: &Path) -> io::Result<Value> {
             left -= n as u64;
         }
         fo.sync_all()?;
-        let got = sha256_tensor(&TensorLoc { file: shard.clone(), ..dst })?;
+        let got = hash_tensor(&mut fo, dst, &mut hash_buf)?;
         let exact = Some(got.as_str()) == e["source_sha256"].as_str();
         if !exact {
             return Err(corrupt(format!("restored {name} does not match the original hash")));
