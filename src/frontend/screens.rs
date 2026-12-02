@@ -406,6 +406,9 @@ fn compare_card(p: &mut Paint, left: f32, y: f32, width: f32, v: &CompareView, t
 
 // ---------------------------------------------------------------- Quantize
 pub struct QuantizeView<'a> {
+    pub native: bool,
+    pub native_profile: usize,
+    pub native_refine: bool,
     pub model: &'a ModelView,
     /// The app's goal index: 0 balanced, 1 smallest, 2 fastest, 3 maximum quality.
     pub goal: usize,
@@ -421,6 +424,8 @@ pub struct QuantizeView<'a> {
 
 #[derive(Default)]
 pub struct QuantizeActions {
+    pub native_profile: Option<usize>,
+    pub toggle_refine: bool,
     pub compare: CompareActions,
     pub choose_file: bool,
     pub choose_folder: bool,
@@ -440,6 +445,7 @@ pub struct QuantizeActions {
 }
 
 pub fn quantize(p: &mut Paint, icons: &mut IconAtlas, area: Rect, scroll: f32, v: &QuantizeView) -> QuantizeActions {
+    if v.native { return native_quantize(p, icons, area, scroll, v); }
     let mut a = QuantizeActions::default();
     p.begin(area);
     let (left, width) = column(area, 848.0);
@@ -603,6 +609,65 @@ pub fn quantize(p: &mut Paint, icons: &mut IconAtlas, area: Rect, scroll: f32, v
     a.height = y + scroll - area.min.y + 40.0;
     p.end();
     a
+}
+
+// Native safetensors uses a separate, explicit conversion workflow; no GGUF claims.
+fn native_quantize(p: &mut Paint, icons: &mut IconAtlas, area: Rect, scroll:f32, v:&QuantizeView) -> QuantizeActions {
+    let mut a=QuantizeActions::default();
+    p.begin(area);
+    let (left,width)=column(area,848.0);
+    let mut y=area.min.y+44.0-scroll;
+    y=page_title(p,left,y,"Quantize Safetensors","CPU-streamed weight conversion for image and video models. Test the result in your target GPU runtime.",width);
+    y=step_heading(p,left,y,width,"Step 1 — Choose original model","");
+    let (ny,m)=model_card(p,icons,left,y,width,v.model,accent());
+    y=ny;
+    a.choose_file=m.file && !v.job.busy;
+    a.choose_folder=m.folder && !v.job.busy;
+    y=step_heading(p,left,y,width,"Step 2 — Choose precision","Original floating checkpoint required; no training or GPU needed");
+    let w=(width-16.0)/2.0;
+    for (i,(goal,title,body,foot)) in [(0usize,"W4A8","Smaller packed weights. First choice for fitting a model into limited VRAM.","4-bit weights · 8-bit activation format"),(3usize,"W6A8","Higher weight precision and larger output. Compare with the 4-bit result.","6-bit weights · 8-bit activation format")].iter().enumerate(){
+        let rect=Rect::from_min_size(Vec2::new(left+i as f32*(w+16.0),y),Vec2::new(w,166.0));
+        if choice_card(p,icons,rect,title,"",body,foot,(v.goal==3)==(*goal==3),accent())&&!v.job.busy{a.goal=Some(*goal);}
+    }
+    y+=182.0;
+    let settings=Rect::from_min_size(Vec2::new(left,y),Vec2::new(width,126.0));
+    p.card(settings);
+    p.text("Model architecture",Vec2::new(left+20.0,y+14.0),14.0,true,look::text());
+    for (i,label) in ["MiniMax H3 / H3 Image","Wan / Echo"].iter().enumerate(){
+        let r=Rect::from_min_size(Vec2::new(left+20.0+i as f32*(w-10.0),y+39.0),Vec2::new(w-30.0,34.0));
+        let style=if v.native_profile==i{Button::Primary}else{Button::Secondary};
+        if p.button(r,label,style)&&!v.job.busy{a.native_profile=Some(i);}
+    }
+    let r=Rect::from_min_size(Vec2::new(left+20.0,y+82.0),Vec2::new(width-40.0,32.0));
+    let label=if v.native_refine{"Grid refinement: ON — improve weight fit (slower conversion)"}else{"Grid refinement: OFF — faster conversion"};
+    if p.button(r,label,Button::Secondary)&&!v.job.busy{a.toggle_refine=true;}
+    y=settings.max.y+30.0;
+    y=step_heading(p,left,y,width,"Step 3 — Review and start","");
+    if v.job.busy{
+        let (ny,stop)=job_panel(p,left,y,width,v.job,accent());y=ny;a.cancel=stop;
+    } else{
+        let review=Rect::from_min_size(Vec2::new(left,y),Vec2::new(width,140.0));
+        p.card(review);
+        p.text("Output folder",Vec2::new(left+20.0,y+16.0),13.5,true,look::text());
+        p.fitted(&v.output,Vec2::new(left+20.0,y+42.0),13.0,false,width-160.0,muted());
+        a.choose_output=p.button(Rect::from_min_size(Vec2::new(review.max.x-128.0,y+28.0),Vec2::new(108.0,34.0)),"Change folder",Button::Secondary);
+        if v.model.state==ModelState::Ready{
+            a.preview=p.button(Rect::from_min_size(Vec2::new(left+20.0,y+88.0),Vec2::new(150.0,36.0)),"Preview plan",Button::Primary);
+        }else{p.text("Choose and inspect a safetensors file first.",Vec2::new(left+20.0,y+94.0),13.0,false,muted());}
+        y=review.max.y+20.0;
+    }
+    if let Some(plan)=&v.plan{
+        let buttons:&[(&str,Button)]=if plan.ready&&!v.job.busy{&[("Approve and run",Button::Primary)]}else{&[]};
+        let (ny,hit)=report_card(p,left,y,width,&plan.headline,if plan.ready{accent()}else{warn()},&plan.lines,buttons);
+        y=ny;a.approve=hit.is_some();
+    }
+    if let Some(result)=&v.result{
+        let buttons:&[(&str,Button)]=if result.has_output{&[("Export report",Button::Secondary),("Show in folder",Button::Primary)]}else{&[]};
+        let (ny,hit)=report_card(p,left,y,width,&result.headline,warn(),&result.lines,buttons);
+        y=ny;match hit{Some(0)=>a.export=true,Some(1)=>a.open_folder=true,_=>{}}
+    }
+    y=status_line(p,left,y,width,&v.job.status);
+    a.height=y+scroll-area.min.y+40.0;p.end();a
 }
 
 // ---------------------------------------------------------------- Uncensor
@@ -824,6 +889,12 @@ fn state_words(state: &str) -> (String, Color) {
     (words, color)
 }
 
+fn visible_history_rows(y:f32,area:Rect,len:usize)->std::ops::Range<usize>{
+    let first=((area.min.y-y-68.0)/78.0).ceil().max(0.0) as usize;
+    let last=(((area.max.y-y)/78.0).floor()+1.0).max(0.0) as usize;
+    first.min(len)..last.max(first).min(len)
+}
+
 pub fn queue(p: &mut Paint, area: Rect, scroll: f32, job: &JobView, name: &str, history: &[HistoryRow]) -> QueueActions {
     let mut a = QueueActions::default();
     p.begin(area);
@@ -861,12 +932,10 @@ pub fn queue(p: &mut Paint, area: Rect, scroll: f32, job: &JobView, name: &str, 
         p.centred_y("Finished jobs will be listed here.", rect.min.x + 22.0, rect, 14.0, false, muted());
         y = rect.max.y + 20.0;
     }
-    for (i, row) in history.iter().enumerate() {
-        let rect = Rect::from_min_size(Vec2::new(left, y), Vec2::new(width, 68.0));
-        y = rect.max.y + 10.0;
-        if rect.max.y < area.min.y || rect.min.y > area.max.y {
-            continue;
-        }
+    let history_top=y;
+    for i in visible_history_rows(history_top,area,history.len()) {
+        let row=&history[i];
+        let rect=Rect::from_min_size(Vec2::new(left,history_top+i as f32*78.0),Vec2::new(width,68.0));
         p.card(rect);
         let x = rect.min.x + 22.0;
         let mut right = rect.max.x - 22.0;
@@ -885,6 +954,7 @@ pub fn queue(p: &mut Paint, area: Rect, scroll: f32, job: &JobView, name: &str, 
         p.fitted(&row.name, Vec2::new(x, rect.min.y + 14.0), 15.0, true, room, look::text());
         p.fitted(&row.detail, Vec2::new(x, rect.min.y + 39.0), 13.0, false, room, muted());
     }
+    y=history_top+history.len() as f32*78.0;
     a.height = y + scroll - area.min.y + 40.0;
     p.end();
     a
@@ -911,7 +981,7 @@ pub struct ModelsActions {
     pub height: f32,
 }
 
-pub fn models(p: &mut Paint, area: Rect, scroll: f32, rows: &[ModelRow]) -> ModelsActions {
+pub fn models(p: &mut Paint, area: Rect, scroll: f32, rows: &[ModelRow], scanning:bool) -> ModelsActions {
     let mut a = ModelsActions::default();
     p.begin(area);
     let (left, width) = column(area, 848.0);
@@ -919,12 +989,12 @@ pub fn models(p: &mut Paint, area: Rect, scroll: f32, rows: &[ModelRow]) -> Mode
     let add = Rect::from_min_size(Vec2::new(left + width - 124.0, y + 2.0), Vec2::new(124.0, 36.0));
     let again = Rect::from_min_size(Vec2::new(add.min.x - 10.0 - 110.0, add.min.y), Vec2::new(110.0, 36.0));
     a.add = p.button(add, "Add model", Button::Primary);
-    a.rescan = p.button(again, "Look again", Button::Secondary);
-    y = page_title(p, left, y, "Models", "Models you opened, models Ojon made, and GGUF files in your model folders.", width);
+    a.rescan = p.button(again, if scanning {"Scanning…"} else {"Look again"}, Button::Secondary);
+    y = page_title(p, left, y, "Models", "Models you opened, models Ojon made, and GGUF or safetensors files in your model folders.", width);
     if rows.is_empty() {
         let rect = Rect::from_min_size(Vec2::new(left, y), Vec2::new(width, 64.0));
         p.card(rect);
-        p.centred_y("No models yet. Add one to start.", rect.min.x + 22.0, rect, 14.0, false, muted());
+        p.centred_y(if scanning {"Looking for models…"}else{"No models yet. Add one to start."}, rect.min.x + 22.0, rect, 14.0, false, muted());
         y = rect.max.y + 20.0;
     }
     for (i, row) in rows.iter().enumerate() {
@@ -1238,4 +1308,21 @@ pub fn setup_assistant(p: &mut Paint, icons: &mut IconAtlas, window: Rect, v: &S
         }
     }
     a
+}
+
+#[cfg(test)]
+mod history_viewport_tests {
+    use super::*;
+    #[test]
+    fn visible_queue_indices_match_full_scan() {
+        let area=Rect::from_min_size(Vec2::new(0.,80.),Vec2::new(1000.,680.));
+        for len in [0,1,20,1000] {
+            for y in [1000.,760.,80.,12.,-123.5,-10000.0,-78000.] {
+                let expected:Vec<_>=(0..len).filter(|&i|{
+                    let top=y+i as f32*78.;top+68.>=area.min.y&&top<=area.max.y
+                }).collect();
+                assert_eq!(visible_history_rows(y,area,len).collect::<Vec<_>>(),expected);
+            }
+        }
+    }
 }

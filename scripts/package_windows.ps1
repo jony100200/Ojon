@@ -34,6 +34,8 @@ foreach ($exe in "ojon.exe", "ojon-gui.exe") {
     Copy-Item $built $stage
 }
 Copy-Item (Join-Path $root "data") $stage -Recurse
+Copy-Item (Join-Path $root "docs") $stage -Recurse
+Copy-Item (Join-Path $root "assets") $stage -Recurse
 Copy-Item (Join-Path $root "LICENSE"), (Join-Path $root "README.md"), (Join-Path $root "USER_GUIDE.md") $stage
 Copy-Item (Join-Path $root "packaging\windows\*") $stage
 

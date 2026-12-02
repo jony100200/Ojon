@@ -48,6 +48,7 @@ use ui_widgets::{
 
 use super::look;
 use super::screens;
+use super::{job_events::{EventSender,DRAIN_BUDGET},model_library::{Discovery,ScanInput}};
 
 // Native Windows clipboard: cheap path pasting without a browser/UI runtime.
 // Safe only for CF_UNICODETEXT global-memory clipboard handles.
@@ -348,6 +349,8 @@ enum WorkerEvent {
     Inspected(Result<(GgufSummary, ModelProbe, Option<ModelTopology>), String>),
     HfInspected(Result<(HfFolderInfo, ModelProbe), String>),
     StandaloneProbed(Result<ModelProbe, String>),
+    NativePlan(NativeQuantConfig, Result<serde_json::Value,String>),
+    NativeRun(Result<serde_json::Value,String>),
     Planned(Result<String, String>),
     OptimizerPlan(OptimizeWorkflowRequest, Result<serde_json::Value, String>),
     OptimizerRun(Result<serde_json::Value, String>),
@@ -368,6 +371,50 @@ enum WorkerEvent {
     Log(String),
 }
 
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct NativeQuantConfig {
+    source: PathBuf,
+    output: PathBuf,
+    six: bool,
+    wan: bool,
+    refine: bool,
+}
+fn native_source(source:&str)->bool{
+    Path::new(source.trim()).extension().is_some_and(|e|e.eq_ignore_ascii_case("safetensors"))
+}
+fn native_config(source:&str,folder:&str,goal:usize,profile:usize,refine:bool)->NativeQuantConfig{
+    let source=PathBuf::from(source.trim());
+    let dir=if folder.trim().is_empty(){source.parent().unwrap_or(Path::new(".")).to_path_buf()}else{PathBuf::from(folder.trim())};
+    let stem=source.file_stem().unwrap_or_default().to_string_lossy();
+    let output=dir.join(format!("{stem}-Ojon-{}{}.safetensors",if goal==3{"W6A8"}else{"W4A8"},if refine{"-Refined"}else{""}));
+    NativeQuantConfig{source,output,six:goal==3,wan:profile==1,refine}
+}
+impl NativeQuantConfig{
+    fn request(&self)->ojon_backend::quant::w4a8::Request{
+        use ojon_backend::quant::w4a8::{Bits,Request,h3_default_layers,wan_default_layers};
+        Request{source:self.source.clone(),output:self.output.clone(),bits:if self.six{Bits::Six}else{Bits::Four},
+            layers:if self.wan{wan_default_layers()}else{h3_default_layers()},
+            threads:std::thread::available_parallelism().map(|n|n.get().saturating_sub(2).clamp(1,16)).unwrap_or(4)}
+    }
+    fn plan(&self)->std::io::Result<serde_json::Value>{
+        use ojon_backend::quant::w4a8::convert::describe_plan_with_refinement;
+        let mut plan=describe_plan_with_refinement(&self.request(),&Default::default(),self.refine)?;
+        let parent=self.output.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let resources=resource_plan(&self.source,parent,ResourceMode::Pack,"cpu")?;
+        let disk=resources["free_output_volume_bytes"].as_u64();
+        let ram=resources["free_host_ram_bytes"].as_u64();
+        let needed=plan["estimated_output_bytes"].as_u64().unwrap_or(u64::MAX);
+        let peak=plan["estimated_peak_ram_bytes"].as_u64().unwrap_or(u64::MAX);
+        let disk_ok=disk.is_some_and(|n|n>=needed.saturating_add(512*1024*1024));
+        let ram_ok=ram.is_some_and(|n|n>=peak.saturating_add(1024*1024*1024));
+        plan["disk_space_verified"]=serde_json::json!(disk_ok);
+        plan["ram_budget_verified"]=serde_json::json!(ram_ok);
+        plan["free_output_volume_bytes"]=serde_json::json!(disk);
+        plan["free_host_ram_bytes"]=serde_json::json!(ram);
+        plan["run_ready"]=serde_json::json!(plan["run_ready"]==true&&disk_ok&&ram_ok);
+        Ok(plan)
+    }
+}
 struct Workstation {
     source: String,
     output: String,
@@ -395,6 +442,8 @@ struct Workstation {
     compare: Option<screens::CompareResult>,
     models: Vec<screens::ModelRow>,
     model_paths: Vec<PathBuf>,
+    discovery: Discovery,
+    event_backlog: bool,
     backends_expanded: bool,
     advanced_opt_expanded: bool,
     advanced_unc_expanded: bool,
@@ -421,6 +470,11 @@ struct Workstation {
     opt_speed_ratio: String,
     opt_planned: Option<(OptimizeWorkflowRequest, serde_json::Value)>,
     opt_result: Option<serde_json::Value>,
+    native_profile: usize,
+    native_refine: bool,
+    native_running: bool,
+    native_planned: Option<(NativeQuantConfig,serde_json::Value)>,
+    native_result: Option<serde_json::Value>,
     unc_trace: String,
     unc_output: String,
     unc_strength: String,
@@ -451,10 +505,11 @@ struct Workstation {
     current_stage: String,
     completed_stages: Vec<String>,
     job_history: Vec<JobHistoryEntry>,
+    history_rows: Vec<screens::HistoryRow>,
     log_tail: VecDeque<String>,
     status: String,
     busy: bool,
-    tx: mpsc::Sender<WorkerEvent>,
+    tx: EventSender<WorkerEvent>,
     rx: mpsc::Receiver<WorkerEvent>,
     icons: IconAtlas,
     brand_tex_id: Option<u64>,
@@ -466,9 +521,25 @@ struct Workstation {
     needs_redraw: bool,
 }
 
+fn history_rows(history:&[JobHistoryEntry])->Vec<screens::HistoryRow>{
+    history.iter().rev().map(|job|{
+        let name=Path::new(&job.source_model).file_name()
+            .map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||job.source_model.clone());
+        let workflow=match job.workflow.as_str() {
+            "optimize_model"=>"Quantize", name if name.starts_with("uncensor")=>"Uncensor",name=>name,
+        };
+        let mut detail=String::with_capacity(workflow.len()+job.objective_or_mode.len()+job.current_stage.len()+14);
+        for part in [workflow,job.objective_or_mode.as_str(),job.current_stage.as_str()] {
+            if !part.trim().is_empty(){if !detail.is_empty(){detail.push_str("  ·  ");}detail.push_str(part);}
+        }
+        screens::HistoryRow{name,detail,state:job.status.clone(),
+            action:if job.result_artifact.is_some(){Some("Load result")}
+            else if job.status=="CHECKPOINT_RECOVERABLE"{Some("Recover")}else{None}}
+    }).collect()
+}
 impl Workstation {
     fn new() -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = EventSender::channel(|event| matches!(event, WorkerEvent::Log(_)));
         let (settings, settings_problem) = match load_settings() {
             Ok(value) => (value, None),
             Err(e) => (LocalSettings::default(), Some(e.to_string())),
@@ -591,6 +662,8 @@ impl Workstation {
             compare: None,
             models: Vec::new(),
             model_paths: Vec::new(),
+            discovery: Discovery::default(),
+            event_backlog: false,
             backends_expanded: false,
             advanced_opt_expanded: false,
             advanced_unc_expanded: false,
@@ -621,6 +694,7 @@ impl Workstation {
             opt_speed_ratio:settings.balanced_min_speed_ratio.to_string(),
             opt_planned: None,
             opt_result: None,
+            native_profile:0,native_refine:true,native_running:false,native_planned:None,native_result:None,
             unc_trace:String::new(),
             unc_output:String::new(),
             unc_strength:"0.7".into(),
@@ -647,6 +721,7 @@ impl Workstation {
             last_elapsed: None,
             current_stage: "Idle".into(),
             completed_stages: Vec::new(),
+            history_rows: history_rows(&job_history),
             job_history,
             log_tail: VecDeque::new(),
             status:settings_problem.map(|e|format!(
@@ -801,75 +876,19 @@ impl Workstation {
         self.needs_redraw = true;
     }
 
-    /// Rebuild the Models list: files from the job history, plus GGUF files in the folders
-    /// the person already uses (model folder, the current model's folder, result folders).
+    /// Snapshot model locations on the UI thread, then scan on one worker.
     fn refresh_models(&mut self) {
-        let mut seen = std::collections::HashSet::new();
-        let mut found: Vec<(PathBuf, bool)> = Vec::new();
-        let mut add = |path: PathBuf, made: bool, found: &mut Vec<(PathBuf, bool)>| {
-            if !path.as_os_str().is_empty() && seen.insert(path.to_string_lossy().to_lowercase()) {
-                found.push((path, made));
-            }
-        };
-        add(PathBuf::from(self.source.trim()), false, &mut found);
-        for job in self.job_history.iter().rev() {
-            if let Some(result) = &job.result_artifact {
-                add(PathBuf::from(result), true, &mut found);
-            }
-            add(PathBuf::from(&job.source_model), false, &mut found);
+        let input=ScanInput::new(&self.source,&self.job_history,self.local_settings.model_directory.as_deref(),
+            [&self.opt_output,&self.unc_output]);
+        if let Err(e)=self.discovery.request(input){self.status=format!("Cannot scan models: {e}");}
+        self.needs_redraw=true;
+    }
+    fn poll_models(&mut self) {
+        match self.discovery.poll(){
+            Ok(Some(result))=>{self.models=result.rows;self.model_paths=result.paths;self.needs_redraw=true;}
+            Ok(None)=>{},
+            Err(e)=>{self.status=format!("Cannot scan models: {e}");self.needs_redraw=true;}
         }
-        let mut folders: Vec<PathBuf> = Vec::new();
-        if let Some(dir) = &self.local_settings.model_directory {
-            folders.push(PathBuf::from(dir));
-        }
-        if let Some(parent) = Path::new(self.source.trim()).parent() {
-            folders.push(parent.to_path_buf());
-        }
-        for dir in [self.opt_output.trim(), self.unc_output.trim()] {
-            if !dir.is_empty() {
-                folders.push(PathBuf::from(dir));
-            }
-        }
-        for folder in folders {
-            let Ok(entries) = std::fs::read_dir(&folder) else {
-                continue;
-            };
-            for entry in entries.flatten().take(400) {
-                let path = entry.path();
-                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
-                    add(path, false, &mut found);
-                }
-            }
-        }
-        found.truncate(200);
-        self.models = found
-            .iter()
-            .map(|(path, made)| {
-                let meta = std::fs::metadata(path).ok();
-                let size = meta.as_ref().filter(|m| m.is_file()).map(|m| {
-                    let bytes = m.len() as f64;
-                    if bytes >= 1_073_741_824.0 {
-                        format!("{:.2} GiB", bytes / 1_073_741_824.0)
-                    } else {
-                        format!("{:.0} MB", bytes / 1_048_576.0)
-                    }
-                });
-                screens::ModelRow {
-                    name: path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.to_string_lossy().into_owned()),
-                    folder: path
-                        .parent()
-                        .map(|d| d.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    size: size.unwrap_or_default(),
-                    made_by_ojon: *made,
-                    missing: meta.is_none(),
-                }
-            })
-            .collect();
-        self.model_paths = found.into_iter().map(|(path, _)| path).collect();
     }
 
     fn rescan_backends(&mut self) {
@@ -1010,6 +1029,8 @@ impl Workstation {
         self.last_output = None;
         self.opt_planned = None;
         self.opt_result = None;
+        self.native_planned=None;
+        self.native_result=None;
         let parent_dir = path
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
@@ -1324,7 +1345,58 @@ impl Workstation {
             .map_err(|_| "Allowed PPL regression must be a number from 0 to 100".to_owned())?;
         Ok(req)
     }
+    fn native_config(&self)->NativeQuantConfig{
+        native_config(&self.source,&self.opt_output,self.opt_goal,self.native_profile,self.native_refine)
+    }
+    fn start_native_plan(&mut self){
+        if self.busy{return;}
+        if self.inspected_source.as_deref()!=Some(self.source.as_str())||self.probe.is_none(){
+            self.status="Inspect an original safetensors checkpoint first.".into();self.needs_redraw=true;return;
+        }
+        let config=self.native_config();
+        let tx=self.tx.clone();
+        clear_job_cancel();
+        self.native_planned=None;self.native_result=None;
+        self.native_running=true;self.busy=true;self.started_at=Some(Instant::now());
+        self.current_stage="Planning native safetensors conversion".into();
+        self.status="Checking tensor catalogue, destination, RAM and disk capacity.".into();self.needs_redraw=true;
+        std::thread::spawn(move||{
+            let result=config.plan().map_err(|e|e.to_string());
+            let _=tx.send(WorkerEvent::NativePlan(config,result));
+        });
+    }
+    fn start_native_run(&mut self){
+        if self.busy{return;}
+        let config=self.native_config();
+        if !matches!(self.native_planned.as_ref(),Some((c,p)) if *c==config && p["run_ready"]==true){
+            self.status="Preview and approve the current conversion settings first.".into();self.needs_redraw=true;return;
+        }
+        clear_job_cancel();
+        let tx=self.tx.clone();
+        self.native_planned=None;self.native_result=None;
+        self.native_running=true;self.busy=true;self.started_at=Some(Instant::now());
+        self.log_tail.clear();self.completed_stages.clear();
+        self.current_stage="Streaming native safetensors conversion".into();
+        self.status="Quantizing on CPU in bounded batches. Cancellation waits for the current tensor.".into();
+        self.needs_redraw=true;
+        let job_id=record_job_start("native_safetensors_quantization",&config.source,&config.output,if config.six{"W6A8"}else{"W4A8"},"Streaming native safetensors conversion").unwrap_or_else(|_|"native_quant_job".into());
+        self.job_history=load_job_history().unwrap_or_default();
+        self.history_rows = history_rows(&self.job_history);
+        std::thread::spawn(move||{
+            let result=(||->std::io::Result<serde_json::Value>{
+                use ojon_backend::quant::w4a8::convert::run_with_refinement_cancellable;
+                if config.plan()?["run_ready"]!=true{return Err(std::io::Error::other("Resource or destination preflight no longer passes"));}
+                run_with_refinement_cancellable(&config.request(),&Default::default(),config.refine,|line|{let _=tx.send(WorkerEvent::Log(line.chars().take(2048).collect()));},is_job_cancelled)
+            })().map_err(|e|e.to_string());
+            match &result{
+                Ok(_)=>{let _=finish_job_history(&job_id,"CONVERTED_NOT_QUALITY_VERIFIED",Some(&config.output),"Safetensors conversion complete; GPU inference and quality unverified");}
+                Err(err)=>{let _=finish_job_history(&job_id,if is_job_cancelled(){"CANCELLED"}else{"FAILED"},None,err);}
+            }
+            let _=tx.send(WorkerEvent::NativeRun(result));
+        });
+    }
     fn start_optimizer_advice(&mut self) {
+        if native_source(&self.source){self.start_native_plan();return;}
         if self.busy {
             return;
         }
@@ -1359,6 +1431,7 @@ impl Workstation {
         });
     }
     fn start_optimizer_run(&mut self) {
+        if native_source(&self.source){self.start_native_run();return;}
         if self.busy {
             return;
         }
@@ -1386,6 +1459,7 @@ impl Workstation {
         self.launch_optimizer_worker(request);
     }
     fn start_one_click_optimize(&mut self) {
+        if native_source(&self.source){self.start_native_plan();return;}
         if self.busy {
             return;
         }
@@ -1430,6 +1504,7 @@ impl Workstation {
         )
         .unwrap_or_else(|_| "opt_job".into());
         self.job_history = load_job_history().unwrap_or_default();
+        self.history_rows = history_rows(&self.job_history);
         self.status = format!(
             "Optimising model on {} ({:?}); live logs below.",
             request.device, request.goal
@@ -1453,7 +1528,7 @@ impl Workstation {
                     ));
                     let _ = update_job_stage(&jid, "Evaluating quality, reload & speed");
                 }
-                let _ = logs.send(WorkerEvent::Log(line.to_owned()));
+                let _ = logs.send(WorkerEvent::Log(line.chars().take(2048).collect()));
             })
             .map_err(|e| e.to_string());
             match &result {
@@ -1486,6 +1561,7 @@ impl Workstation {
             return;
         }
         request_job_cancel();
+        if self.native_running {self.status="Cancellation requested. Waiting for the current tensor or plan to finish safely.".into();self.needs_redraw=true;return;}
         self.busy = false;
         self.current_stage = "Cancelled by user".into();
         self.last_elapsed = self.started_at.take().map(|s| s.elapsed());
@@ -1498,6 +1574,7 @@ impl Workstation {
             }
             let _ = save_job_history(&entries);
             self.job_history = entries;
+        self.history_rows = history_rows(&self.job_history);
         }
         self.status = "Active job cancelled safely. Any completed candidate checkpoints remain in the output folder.".into();
         self.needs_redraw = true;
@@ -1602,7 +1679,7 @@ impl Workstation {
         std::thread::spawn(move || {
             let logger = tx.clone();
             let result = execute_uncensor(&request, |line| {
-                let _ = logger.send(WorkerEvent::Log(line.to_owned()));
+                let _ = logger.send(WorkerEvent::Log(line.chars().take(2048).collect()));
             })
             .map_err(|e| e.to_string());
             let _ = tx.send(WorkerEvent::UncensorRun(result));
@@ -1814,6 +1891,7 @@ impl Workstation {
         )
         .unwrap_or_else(|_| "unc_job".into());
         self.job_history = load_job_history().unwrap_or_default();
+        self.history_rows = history_rows(&self.job_history);
         self.status = "Automatic uncensor search running: capturing directions, testing candidate edits, verifying capabilities...".into();
         self.needs_redraw = true;
         std::thread::spawn(move || {
@@ -1836,7 +1914,7 @@ impl Workstation {
                         ));
                         let _ = update_job_stage(&jid, "Reloading & verifying published winner");
                     }
-                    let _ = logger.send(WorkerEvent::Log(line.to_owned()));
+                    let _ = logger.send(WorkerEvent::Log(line.chars().take(2048).collect()));
                 }),
                 Err(e) => Err(e),
             }
@@ -1915,7 +1993,7 @@ impl Workstation {
                 )
                 .and_then(|plan| {
                     quantize_hf_with_log(&plan, |line| {
-                        let _ = tx.send(WorkerEvent::Log(line.to_owned()));
+                        let _ = tx.send(WorkerEvent::Log(line.chars().take(2048).collect()));
                     })
                 })
                 .map_err(|e| e.to_string());
@@ -1930,7 +2008,7 @@ impl Workstation {
                 )
                 .and_then(|plan| {
                     quantize_gguf_with_log(&plan, |line| {
-                        let _ = tx.send(WorkerEvent::Log(line.to_owned()));
+                        let _ = tx.send(WorkerEvent::Log(line.chars().take(2048).collect()));
                     })
                 })
                 .map_err(|e| e.to_string());
@@ -2091,7 +2169,13 @@ impl Workstation {
         });
     }
     fn poll(&mut self) {
-        while let Ok(message) = self.rx.try_recv() {
+        self.poll_models();
+        let dropped=self.tx.begin_drain();
+        self.event_backlog=false;
+        let mut handled=0;
+        while handled<DRAIN_BUDGET {
+            let Ok(message)=self.rx.try_recv()else{break;};
+            handled+=1;
             self.needs_redraw = true;
             if let WorkerEvent::Log(line) = message {
                 let truncated: String = line
@@ -2123,6 +2207,7 @@ impl Workstation {
             self.busy = false;
             self.last_elapsed = self.started_at.take().map(|start| start.elapsed());
             self.job_history = load_job_history().unwrap_or_default();
+        self.history_rows = history_rows(&self.job_history);
             match message {
                 WorkerEvent::Inspected(Ok((model, probe, topo))) => {
                     let topo_note = topo
@@ -2161,6 +2246,21 @@ impl Workstation {
                     self.hf_folder = Some(info);
                     self.probe = Some(probe);
                     self.current_stage = "HF folder inspected".into();
+                }
+                WorkerEvent::NativePlan(config,result)=>{
+                    self.native_running=false;
+                    if is_job_cancelled(){self.current_stage="Cancelled".into();self.status="Plan cancelled.".into();self.native_planned=None;}
+                    else{match result{
+                        Ok(plan)=>{self.current_stage="Native quantization plan ready".into();self.status=if plan["run_ready"]==true{"Review and approve the native conversion.".into()}else{"Preflight blocked: check destination and resource capacities.".into()};self.native_planned=Some((config,plan));}
+                        Err(e)=>{self.current_stage="Plan blocked".into();self.status=format!("Native conversion preflight failed: {e}");}
+                    }}
+                }
+                WorkerEvent::NativeRun(result)=>{
+                    self.native_running=false;
+                    match result{
+                        Ok(receipt)=>{self.current_stage="Safetensors saved".into();self.status="Converted checkpoint saved. Test it in the target GPU runtime; visual quality not verified.".into();self.native_result=Some(receipt);}
+                        Err(e)=>{self.current_stage=if is_job_cancelled(){"Cancelled".into()}else{"Conversion failed".into()};self.status=format!("Native conversion: {e}");}
+                    }
                 }
                 WorkerEvent::StandaloneProbed(Ok(probe)) => {
                     self.status = format!(
@@ -2352,6 +2452,12 @@ impl Workstation {
                 }
             }
         }
+        self.event_backlog=handled==DRAIN_BUDGET;
+        if dropped>0 {
+            self.log_tail.push_back(format!("{dropped} display log lines omitted while busy"));
+            while self.log_tail.len()>8{self.log_tail.pop_front();}
+            self.needs_redraw=true;
+        }
         // One render tick per second while processing, even when a backend is
         // temporarily silent. No continuous idle repaint or invented metrics.
         if self.busy {
@@ -2508,6 +2614,10 @@ impl Workstation {
         let opt_speed_ratio = &mut self.opt_speed_ratio;
         let opt_planned = self.opt_planned.as_ref();
         let opt_result = self.opt_result.as_ref();
+        let native_profile=&mut self.native_profile;
+        let native_refine=&mut self.native_refine;
+        let native_planned=self.native_planned.as_ref();
+        let native_result=self.native_result.as_ref();
         let unc_trace = &mut self.unc_trace;
         let unc_output = &mut self.unc_output;
         let unc_strength = &mut self.unc_strength;
@@ -2675,7 +2785,7 @@ impl Workstation {
                 screens::ModelView {
                     name: file_name(src),
                     facts: format!("{}  ·  {:.2} GiB", p.category.as_str(), gib(p.bytes)),
-                    state: screens::ModelState::MetadataOnly,
+                    state: if screen == look::Screen::Quantize && native_source(src){screens::ModelState::Ready}else{screens::ModelState::MetadataOnly},
                 }
             } else {
                 screens::ModelView {
@@ -2773,7 +2883,15 @@ impl Workstation {
                 .or_else(|| detected_gpus.first())
                 .map(|gpu| format!("{}  ·  {:.1} GiB free", gpu.name, gib(gpu.free_vram_bytes)))
                 .unwrap_or_else(|| "Auto: a GPU if your tools report one".into());
-            let plan = opt_planned.map(|(_, review)| {
+            let native=native_source(source);
+            let config=native_config(source,opt_output,*opt_goal,*native_profile,*native_refine);
+            let plan = if native {native_planned.map(|(planned,value)|{
+                let current=*planned==config;
+                let ready=current&&value["run_ready"]==true;
+                let mut lines=vec![format!("Output: {}",config.output.display()),format!("{} tensors to quantize, {} preserved",value["tensors_quantized"],value["tensors_copied"]),format!("Expected {:.2} GiB; estimated working RAM {:.2} GiB",gib(value["estimated_output_bytes"].as_u64().unwrap_or(0)),gib(value["estimated_peak_ram_bytes"].as_u64().unwrap_or(0))),format!("Disk capacity: {} · RAM budget: {}",value["disk_space_verified"],value["ram_budget_verified"])];
+                if value["output_exists"]==true||value["partial_exists"]==true{lines.push("Output or partial file already exists; choose another folder.".into());}
+                screens::PlanView{ready,headline:if ready{"Plan ready for your approval".into()}else if !current{"Settings changed: preview again".into()}else{"Preflight blocked".into()},lines}
+            })}else{opt_planned.map(|(_, review)| {
                 let valid = review["ready_for_user_approved_execution"] == true;
                 let mut lines = vec![format!(
                     "Route: {}",
@@ -2800,8 +2918,8 @@ impl Workstation {
                     },
                     lines,
                 }
-            });
-            let result = opt_result.map(|result| {
+            })};
+            let result=if native{native_result.map(|r|screens::ResultView{accepted:false,headline:"Checkpoint converted — runtime and quality not verified".into(),lines:vec![format!("Output: {}",r["output"].as_str().unwrap_or("unknown")),format!("Size: {:.2} GiB; {} tensors quantized",gib(r["output_bytes"].as_u64().unwrap_or(0)),r["tensors_quantized"]),format!("Weight reconstruction relative L2: {}",r["reconstruction"]["relative_l2"])],has_output:r["output"].is_string()})}else{opt_result.map(|result| {
                 let accepted = result["status"].as_str() == Some("PROVISIONAL_CANDIDATE_FOUND");
                 let mut lines = Vec::new();
                 if let Some(path) = &opt_candidate_path {
@@ -2869,8 +2987,9 @@ impl Workstation {
                     lines,
                     has_output: opt_candidate_path.is_some(),
                 }
-            });
+            })};
             let view = screens::QuantizeView {
+                native,native_profile:*native_profile,native_refine:*native_refine,
                 model: &model_view,
                 goal: *opt_goal,
                 device: *opt_device,
@@ -2889,6 +3008,8 @@ impl Workstation {
             if let Some(goal) = a.goal {
                 *opt_goal = goal;
             }
+            if let Some(profile)=a.native_profile{*native_profile=profile;}
+            if a.toggle_refine{*native_refine=!*native_refine;}
             if let Some(device) = a.device {
                 *opt_device = device;
             }
@@ -2913,7 +3034,8 @@ impl Workstation {
             if a.compare.run {
                 compare_run = opt_candidate_path.clone();
             }
-            if let Some(path) = &opt_candidate_path {
+            if native {if let Some(result)=native_result{if let Some(path)=result["output"].as_str(){let path=PathBuf::from(path);if a.open_folder{open_folder_target=path.parent().map(Path::to_path_buf);}if a.export{export_report_json=Some((path.with_extension("quantization-report.json"),result.clone()));}}}}
+            if !native {if let Some(path) = &opt_candidate_path {
                 if a.open_folder {
                     open_folder_target = path.parent().map(Path::to_path_buf);
                 }
@@ -2928,7 +3050,7 @@ impl Workstation {
                         ));
                     }
                 }
-            }
+            }}
         } else if screen == look::Screen::Uncensor {
             let plan = unc_auto_planned.map(|(_, plan)| screens::PlanView {
                 ready: true,
@@ -3037,7 +3159,7 @@ impl Workstation {
             }
         } else if screen == look::Screen::Models {
             let mut p = look::Paint::new(&mut cmds, &screen_pointer);
-            let a = screens::models(&mut p, area, scroll, &self.models);
+            let a = screens::models(&mut p, area, scroll, &self.models, self.discovery.busy());
             content_height = a.height;
             refresh_models |= a.rescan;
             if a.add {
@@ -3051,37 +3173,9 @@ impl Workstation {
                 open_folder_target = path.parent().map(Path::to_path_buf);
             }
         } else if screen == look::Screen::Queue {
-            let rows: Vec<screens::HistoryRow> = job_history
-                .iter()
-                .rev()
-                .map(|job| screens::HistoryRow {
-                    name: file_name(&job.source_model),
-                    detail: [
-                        match job.workflow.as_str() {
-                            "optimize_model" => "Quantize",
-                            name if name.starts_with("uncensor") => "Uncensor",
-                            name => name,
-                        },
-                        job.objective_or_mode.as_str(),
-                        job.current_stage.as_str(),
-                    ]
-                        .iter()
-                        .filter(|part| !part.trim().is_empty())
-                        .copied()
-                        .collect::<Vec<_>>()
-                        .join("  ·  "),
-                    state: job.status.clone(),
-                    action: if job.result_artifact.is_some() {
-                        Some("Load result")
-                    } else if job.status == "CHECKPOINT_RECOVERABLE" {
-                        Some("Recover")
-                    } else {
-                        None
-                    },
-                })
-                .collect();
+            let rows = &self.history_rows;
             let mut p = look::Paint::new(&mut cmds, &screen_pointer);
-            let a = screens::queue(&mut p, area, scroll, &job_view, &model_view.name, &rows);
+            let a = screens::queue(&mut p, area, scroll, &job_view, &model_view.name, rows);
             content_height = a.height;
             cancel_job |= a.cancel;
             if a.pipeline {
@@ -4560,7 +4654,9 @@ impl ApplicationHandler for DesktopApp {
                 window.request_redraw();
             }
         }
-        if self.ui.busy {
+        if self.ui.event_backlog || self.ui.discovery.busy() {
+            loop_.set_control_flow(ControlFlow::WaitUntil(Instant::now()+Duration::from_millis(50)));
+        } else if self.ui.busy {
             loop_.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_secs(1),
             ));
@@ -4573,6 +4669,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = DesktopApp::new();
+    app.ui.tx.set_proxy(event_loop.create_proxy());
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -4939,6 +5036,36 @@ mod tests {
     }
 
     #[test]
+    fn queue_render_bounded_history_benchmark() {
+        let mut ws=Workstation::new();
+        ws.modal=None;
+        ws.source.clear();
+        ws.go_to(look::Screen::Queue);
+        for n in [0,100,1000] {
+            ws.job_history=(0..n).map(|i| JobHistoryEntry{
+                id:i.to_string(),workflow:"optimize_model".into(),source_model:format!("model-{i}.gguf"),
+                output_dir:String::new(),objective_or_mode:"Balanced".into(),status:"COMPLETED".into(),
+                current_stage:"Completed".into(),started_epoch_secs:0,finished_epoch_secs:Some(1),
+                result_artifact:None,summary_note:String::new(),
+            }).collect();
+            ws.history_rows=history_rows(&ws.job_history);
+            ws.scroll=0.;
+            let mut timings=Vec::with_capacity(12);
+            let mut commands=0;
+            for _ in 0..12 {
+                let start=Instant::now();
+                let frame=ws.render(1500.,960.);
+                commands=frame.commands().len();
+                timings.push(start.elapsed().as_secs_f64()*1000.);
+                std::hint::black_box(frame);
+            }
+            timings.sort_by(f64::total_cmp);
+            println!("QUEUE_RENDER_BENCH rows={n} median_ms={:.4} commands={commands}",timings[6]);
+            assert!(commands<1000);
+        }
+    }
+
+    #[test]
     fn every_place_and_overlay_renders() {
         let mut ws = Workstation::new();
         for screen in look::Screen::ALL {
@@ -5007,6 +5134,8 @@ mod tests {
     #[test]
     fn guided_quantize_choices_reach_the_real_settings() {
         let mut ws = Workstation::new();
+        // This test exercises the GGUF flow, regardless of the last model selected.
+        ws.source.clear();
         ws.modal = None;
         ws.go_to(look::Screen::Quantize);
         for (label, goal) in [("Best Quality", 3), ("Smallest Practical", 1), ("Balanced", 0)] {
@@ -5051,6 +5180,15 @@ mod tests {
         assert_eq!((ws.screen, ws.workspace_tab, ws.unc_tab), (look::Screen::Tools, 2, 1));
     }
 
+    fn wait_for_model_scan(ws:&mut Workstation) {
+        let start=Instant::now();
+        while ws.discovery.busy(){
+            ws.poll_models();
+            assert!(start.elapsed()<Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     #[test]
     fn models_lists_real_files_and_opens_them_in_a_flow() {
         let dir = std::env::temp_dir().join(format!("ojon_models_test_{}", std::process::id()));
@@ -5062,6 +5200,7 @@ mod tests {
         ws.source.clear();
         ws.opt_output = dir.to_string_lossy().into_owned();
         ws.go_to(look::Screen::Models);
+        wait_for_model_scan(&mut ws);
         assert!(ws.models.iter().any(|m| m.name == "tiny.gguf" && !m.missing));
         ws.job_history.push(JobHistoryEntry {
             id: "t".into(),
@@ -5077,6 +5216,7 @@ mod tests {
             summary_note: String::new(),
         });
         assert!(click(&mut ws, "Look again"));
+        wait_for_model_scan(&mut ws);
         assert!(ws.models.iter().any(|m| m.name == "gone.gguf" && m.missing));
         let _ = std::fs::remove_dir_all(&dir);
     }
