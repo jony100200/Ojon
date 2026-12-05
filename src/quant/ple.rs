@@ -5,6 +5,10 @@ use std::io::{self, ErrorKind};
 
 mod encoder;
 pub use encoder::PleEncoder;
+mod shards;
+pub use shards::{PleShardTable, PLE_SHARD_ROWS};
+mod gguf_pack;
+pub use gguf_pack::assemble_ple_gguf;
 
 pub const ROW_BYTES: usize = 25;
 pub const ROW_DIM: usize = 128;
@@ -185,7 +189,7 @@ impl PleLayout {
 mod tests {
     use super::*;
 
-    fn books() -> (Vec<u8>, Vec<u8>) {
+    pub(super) fn books() -> (Vec<u8>, Vec<u8>) {
         let mut base = b"KSPQ2301".to_vec();
         for _ in 0..HEADS {
             for j in 0..GROUPS {
