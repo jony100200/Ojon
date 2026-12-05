@@ -9,6 +9,7 @@ pub mod exl3;
 pub mod kld;
 pub mod kquant;
 pub mod packed;
+pub mod ple;
 pub mod ppl;
 pub mod quant_compare;
 pub mod quant_parity;

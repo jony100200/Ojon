@@ -22,11 +22,13 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Check public documentation footprint
-        run: python scripts/check_public_docs.py
-
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Check public repository boundary
+        run: |
+          rustc --edition 2021 scripts/check_public_docs.rs -o "$env:RUNNER_TEMP/ojon-repo-check.exe"
+          & "$env:RUNNER_TEMP/ojon-repo-check.exe"
 
       - name: Cache Cargo build
         uses: Swatinem/rust-cache@v2
