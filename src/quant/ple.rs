@@ -3,6 +3,9 @@
 use super::kquant::f16_to_f32;
 use std::io::{self, ErrorKind};
 
+mod encoder;
+pub use encoder::PleEncoder;
+
 pub const ROW_BYTES: usize = 25;
 pub const ROW_DIM: usize = 128;
 const HEADS: usize = 16;
@@ -235,6 +238,45 @@ mod tests {
         residual[16..18].fill(0);
         residual[80..82].copy_from_slice(&0x7c00u16.to_le_bytes());
         assert!(PleDecoder::from_books(&base, &residual).is_err());
+    }
+
+    #[test]
+    fn native_encoder_streams_and_rejects_invalid_inputs() {
+        let (base, residual) = books();
+        let mut gram = vec![0.0; HEADS * ROW_DIM * ROW_DIM];
+        for h in 0..HEADS {
+            for j in 0..ROW_DIM {
+                gram[(h * ROW_DIM + j) * ROW_DIM + j] = 1.0;
+            }
+        }
+        assert!(PleEncoder::from_books(&base, &residual, &gram[..1]).is_err());
+        let encoder = PleEncoder::from_books(&base, &residual, &gram).unwrap();
+        assert!(encoder.encode(HEADS, &[0.0; ROW_DIM]).is_err());
+        assert!(encoder.encode(0, &[f32::NAN; ROW_DIM]).is_err());
+        let packed = encoder.encode(0, &[0.0; ROW_DIM]).unwrap();
+        let mut decoded = [9.0; ROW_DIM];
+        PleDecoder::from_books(&base, &residual)
+            .unwrap()
+            .decode(0, &packed, &mut decoded)
+            .unwrap();
+        assert_eq!(decoded, [0.0; ROW_DIM]);
+        let mut source = [0u8; 88];
+        for block in source.chunks_exact_mut(22) {
+            block[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            block[2..6].fill(0xff);
+        }
+        let mut output = Vec::new();
+        assert_eq!(
+            encoder
+                .encode_q5_rows(0, 1, &mut &source[..], &mut output)
+                .unwrap(),
+            25
+        );
+        assert_eq!(output, packed);
+        assert!(encoder
+            .encode_q5_rows(0, 1, &mut &source[..87], &mut output)
+            .is_err());
+        assert_eq!(output, packed);
     }
 
     #[test]
