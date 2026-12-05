@@ -4,7 +4,7 @@ use super::kquant::f16_to_f32;
 use std::io::{self, ErrorKind};
 
 mod encoder;
-pub use encoder::PleEncoder;
+pub use encoder::{PleEncoder, PleGpuAudit, PleGpuBackend, PleGpuVerification, MAX_GPU_BATCH_ROWS};
 mod shards;
 pub use shards::{PleShardTable, PLE_SHARD_ROWS};
 mod gguf_pack;

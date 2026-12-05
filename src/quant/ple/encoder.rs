@@ -3,6 +3,9 @@ use super::{invalid, PleDecoder, HEADS, ROW_BYTES, ROW_DIM};
 use crate::quant::kquant::f16_to_f32;
 use std::io::{self, Read, Write};
 
+mod accelerator;
+pub use accelerator::{PleGpuAudit, PleGpuBackend, PleGpuVerification, MAX_GPU_BATCH_ROWS};
+
 type Row = [f32; ROW_DIM];
 const GRAM_LEN: usize = ROW_DIM * ROW_DIM;
 const SOURCE_ROW_BYTES: usize = 88;
