@@ -28,7 +28,7 @@ impl Precision {
 }
 /// Prefix size for one row: 4-bit plane, 2-bit refinement, 2-bit refinement.
 pub fn prefix_bytes(n: usize, bits: Precision) -> io::Result<usize> {
-    if n == 0 || n % 4 != 0 {
+    if n == 0 || !n.is_multiple_of(4) {
         return Err(invalid("nested width must be divisible by four"));
     }
     n.checked_mul(bits.bits())
@@ -40,7 +40,7 @@ pub fn pack(codes: &[u8], out: &mut [u8]) -> io::Result<()> {
     if prefix_bytes(n, Precision::Eight)? != out.len() {
         return Err(invalid("nested output size"));
     }
-    for (i, p) in codes.chunks_exact(4).enumerate() {
+    for (i, p) in codes.as_chunks::<4>().0.iter().enumerate() {
         let v = [p[0] ^ 128, p[1] ^ 128, p[2] ^ 128, p[3] ^ 128];
         out[2 * i] = (v[0] >> 4) | ((v[1] >> 4) << 4);
         out[2 * i + 1] = (v[2] >> 4) | ((v[3] >> 4) << 4);

@@ -116,8 +116,8 @@ impl Int8Source {
         src.seek(SeekFrom::Start(self.scales.offset))?;
         src.read_exact(&mut raw)?;
         let scales: Vec<f32> = raw
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>().0.iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect();
         if scales.iter().any(|s| !s.is_finite() || *s < 0.) {
             return Err(invalid("invalid INT8 row scale"));
@@ -156,8 +156,8 @@ impl Int8Source {
         src.seek(SeekFrom::Start(self.scales.offset))?;
         src.read_exact(&mut scale_bytes)?;
         let scales = scale_bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>().0.iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect::<Vec<_>>();
         if scales.iter().any(|s| !s.is_finite() || *s < 0.) {
             return Err(invalid("invalid INT8 row scale"));

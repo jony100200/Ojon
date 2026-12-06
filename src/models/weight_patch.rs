@@ -721,7 +721,7 @@ mod tests {
             m.insert((*name).into(), json!({"dtype": dtype, "shape": shape, "data_offsets": [start, payload.len() as u64]}));
         }
         let mut h = serde_json::to_vec(&Value::Object(m)).unwrap();
-        while h.len() % 8 != 0 {
+        while !h.len().is_multiple_of(8) {
             h.push(b' ');
         }
         let mut f = File::create(path).unwrap();

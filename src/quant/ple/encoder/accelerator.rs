@@ -87,7 +87,7 @@ impl PleEncoder {
         let stride = verification.stride()?;
         if head >= HEADS
             || raw.is_empty()
-            || raw.len() % SOURCE_ROW_BYTES != 0
+            || !raw.len().is_multiple_of(SOURCE_ROW_BYTES)
             || raw.len() / SOURCE_ROW_BYTES > MAX_GPU_BATCH_ROWS
             || !worker.is_file()
         {
@@ -128,8 +128,8 @@ impl PleEncoder {
             input.extend(value.to_le_bytes());
         }
         debug_assert_eq!(input.len(), 16 + 109_184);
-        for row in raw.chunks_exact(SOURCE_ROW_BYTES) {
-            let x = decode_q5(row.try_into().expect("exact row length"));
+        for row in raw.as_chunks::<SOURCE_ROW_BYTES>().0 {
+            let x = decode_q5(row);
             if x.iter().any(|v| !v.is_finite() || v.abs() > 1_048_064.0) {
                 return Err(invalid("invalid GPU source row"));
             }
@@ -178,17 +178,17 @@ impl PleEncoder {
         let mut mismatched_rows = 0;
         let mut checked_rows = 0;
         for (i, (source, candidate)) in raw
-            .chunks_exact(SOURCE_ROW_BYTES)
-            .zip(gpu.chunks_exact(ROW_BYTES))
+            .as_chunks::<SOURCE_ROW_BYTES>().0.iter()
+            .zip(gpu.as_chunks::<ROW_BYTES>().0.iter())
             .enumerate()
         {
             let mut decoded = [0.0; ROW_DIM];
             self.decoder.decode(head, candidate, &mut decoded)?;
             if i % stride == 0 || i + 1 == rows {
-                let x = decode_q5(source.try_into().expect("exact row length"));
+                let x = decode_q5(source);
                 let reference = self.encode(head, &x)?;
                 checked_rows += 1;
-                mismatched_rows += usize::from(candidate != reference);
+                mismatched_rows += usize::from(*candidate != reference);
             }
         }
         Ok(PleGpuAudit {

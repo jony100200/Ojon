@@ -138,7 +138,7 @@ fn decide(t: &SrcTensor, plan: &ThreeDPlan, blocks: usize) -> io::Result<Fate> {
     if o.keep_blocks.contains(&index) || o.keep_kinds.iter().any(|k| tail.ends_with(k.as_str())) || o.only_blocks.as_ref().is_some_and(|b| !b.contains(&index)) {
         return Ok(keep);
     }
-    if t.shape.len() != 2 || t.shape[1] as usize % QK_K != 0 {
+    if t.shape.len() != 2 || !(t.shape[1] as usize).is_multiple_of(QK_K) {
         return Ok(keep);
     }
     let sensitive = tail.ends_with("mlp.mlp.2") || tail.ends_with("to_kv");
@@ -361,9 +361,9 @@ fn write_header(w: &mut impl Write, plan: &ThreeDPlan, tensors: &[SrcTensor], fa
 
 fn to_f32(raw: &[u8], dtype: &str) -> Vec<f32> {
     match dtype {
-        "F32" => raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
-        "F16" => raw.chunks_exact(2).map(|c| crate::quant::kquant::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
-        _ => raw.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect(),
+        "F32" => raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
+        "F16" => raw.as_chunks::<2>().0.iter().map(|c| crate::quant::kquant::f16_to_f32(u16::from_le_bytes(*c))).collect(),
+        _ => raw.as_chunks::<2>().0.iter().map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16)).collect(),
     }
 }
 
@@ -567,6 +567,6 @@ mod tests {
     fn q4_km_schedule_adds_bits_to_edges_only() {
         assert!(more_bits(0, 30) && more_bits(29, 30) && more_bits(5, 30));
         assert!(!more_bits(6, 30) && !more_bits(7, 30) && more_bits(8, 30));
-        assert_eq!(ThreeDQuant::from_name("Q8_0").is_err(), true);
+        assert!(ThreeDQuant::from_name("Q8_0").is_err());
     }
 }
