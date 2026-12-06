@@ -624,8 +624,8 @@ mod tests {
             assert_ne!(old, new);
             let n = 8 + u64::from_le_bytes(new[0..8].try_into().unwrap()) as usize;
             let values = new[n..n + 16]
-                .chunks_exact(4)
-                .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
+                .as_chunks::<4>().0.iter()
+                .map(|x| f32::from_le_bytes(*x))
                 .collect::<Vec<_>>();
             if p == 0 {
                 assert_eq!(values, [0.0, 0.0, 0.0, 2.0]);

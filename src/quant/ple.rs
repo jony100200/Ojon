@@ -265,7 +265,7 @@ mod tests {
             .unwrap();
         assert_eq!(decoded, [0.0; ROW_DIM]);
         let mut source = [0u8; 88];
-        for block in source.chunks_exact_mut(22) {
+        for block in source.as_chunks_mut::<22>().0 {
             block[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
             block[2..6].fill(0xff);
         }

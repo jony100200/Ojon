@@ -894,8 +894,8 @@ mod tests {
         let old = tensor_bytes(&src);
         let offset = 8 + u64::from_le_bytes(old[..8].try_into().unwrap()) as usize;
         let edited: Vec<f32> = bytes[offset..offset + 16]
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>().0.iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect();
         assert_eq!(edited, vec![0.0, 0.0, 0.0, 2.0]);
         assert_eq!(&old[offset + 16..], &bytes[offset + 16..]);
@@ -926,7 +926,7 @@ mod tests {
                 .chunks_exact(width)
                 .map(|b| decode_float(b, dtype).unwrap() as f64)
                 .collect();
-            for row in values.chunks_exact(2) {
+            for row in values.as_chunks::<2>().0 {
                 let norm = row.iter().fold(0f64, |acc, &v| acc.hypot(v));
                 assert!((norm - 2.0).abs() < 0.02, "{dtype} norm={norm}");
             }

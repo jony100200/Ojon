@@ -1,5 +1,8 @@
 //! Bounded row batches, one codebook per tensor, direct writes to planned offsets.
 use super::int8_source::Int8Source;
+use super::matrix::Options;
+
+type Observer<'a> = dyn FnMut(&[f32], &[f32]) -> io::Result<()> + 'a;
 use super::quantize::{Bits, RotDtype, CONVROT, GROUP};
 use super::{codebook, levels, matrix, numeric, pack, quantize};
 use crate::models::weight_patch::TensorLoc;
@@ -159,9 +162,18 @@ pub(super) fn write_matrix_mode<R: Read + Seek, W: Write + Seek>(
     threads: usize,
     refine: bool,
 ) -> io::Result<(bool, ErrorStats)> {
-    write_matrix_batched(src, out, t, bits, threads, BATCH_BYTES, refine, |_, _| {
-        Ok(())
-    })
+    write_matrix_batched(
+        src,
+        out,
+        t,
+        Options {
+            bits,
+            threads,
+            refine,
+        },
+        BATCH_BYTES,
+        |_, _| Ok(()),
+    )
 }
 /// Observe exactly the reconstructed rows used by the existing packer, without
 /// materializing a dense checkpoint or introducing a second quantization path.
@@ -174,31 +186,37 @@ pub(super) fn observe_matrix<R: Read + Seek, W: Write + Seek>(
     refine: bool,
     observe: impl FnMut(&[f32], &[f32]) -> io::Result<()>,
 ) -> io::Result<(bool, ErrorStats)> {
-    write_matrix_batched(src, out, t, bits, threads, BATCH_BYTES, refine, observe)
+    write_matrix_batched(
+        src,
+        out,
+        t,
+        Options {
+            bits,
+            threads,
+            refine,
+        },
+        BATCH_BYTES,
+        observe,
+    )
 }
 fn write_matrix_batched<R: Read + Seek, W: Write + Seek>(
     src: &mut R,
     out: &mut W,
     t: &TensorLoc,
-    bits: Bits,
-    threads: usize,
+    options: Options,
     budget: usize,
-    refine: bool,
     mut observe: impl FnMut(&[f32], &[f32]) -> io::Result<()>,
 ) -> io::Result<(bool, ErrorStats)> {
     let (n, k) = (t.shape[0], t.shape[1]);
-    matrix::check_shape(n, k, bits).map_err(invalid)?;
+    matrix::check_shape(n, k, options.bits).map_err(invalid)?;
     let raw_bytes = row_bytes(t)?;
     let batch = (budget / raw_bytes).max(1).min(n);
     let mut load = float_loader(src, t, batch, raw_bytes);
     write_rows(
         out,
-        n,
-        k,
-        bits,
-        threads,
+        [n, k],
+        options,
         batch,
-        refine,
         Some(matrix::rot_dtype(&t.dtype)),
         &mut load,
         Some(&mut observe),
@@ -212,13 +230,11 @@ pub(super) fn write_int8_matrix<W: Write + Seek>(
     out: &mut W,
     t: &TensorLoc,
     spec: &Int8Source,
-    bits: Bits,
-    threads: usize,
-    refine: bool,
-    observe: Option<&mut dyn FnMut(&[f32], &[f32]) -> io::Result<()>>,
+    options: Options,
+    observe: Option<&mut Observer<'_>>,
 ) -> io::Result<(bool, ErrorStats)> {
     let (n, k) = (t.shape[0], t.shape[1]);
-    matrix::check_shape(n, k, bits).map_err(invalid)?;
+    matrix::check_shape(n, k, options.bits).map_err(invalid)?;
     let batch = (BATCH_BYTES / (k * 4)).max(1).min(n);
     let rotation = if spec.compatible_rotation() {
         None
@@ -228,12 +244,9 @@ pub(super) fn write_int8_matrix<W: Write + Seek>(
     let mut reader = spec.rows(src, t)?;
     write_rows(
         out,
-        n,
-        k,
-        bits,
-        threads,
+        [n, k],
+        options,
         batch,
-        refine,
         rotation,
         &mut |start, count, dst| reader.read(start, count, dst),
         observe,
@@ -242,15 +255,16 @@ pub(super) fn write_int8_matrix<W: Write + Seek>(
 
 fn write_rows<W: Write + Seek>(
     out: &mut W,
-    n: usize,
-    k: usize,
-    bits: Bits,
-    threads: usize,
+    [n, k]: [usize; 2],
+    Options {
+        bits,
+        threads,
+        refine,
+    }: Options,
     batch: usize,
-    refine: bool,
     rotation: Option<RotDtype>,
     load: &mut impl FnMut(usize, usize, &mut [f32]) -> io::Result<()>,
-    mut observe: Option<&mut dyn FnMut(&[f32], &[f32]) -> io::Result<()>>,
+    mut observe: Option<&mut Observer<'_>>,
 ) -> io::Result<(bool, ErrorStats)> {
     let (table, fitted) = table_rows(n, k, bits, rotation, load)?;
     let already_rotated = rotation.is_none();
@@ -310,7 +324,9 @@ fn write_rows<W: Write + Seek>(
                 &mut codes,
             );
             for (g, (group_codes, group_output)) in codes
-                .as_chunks::<GROUP>().0.iter()
+                .as_chunks::<GROUP>()
+                .0
+                .iter()
                 .zip(restored.as_chunks_mut::<GROUP>().0.iter_mut())
                 .enumerate()
             {
@@ -378,7 +394,12 @@ fn write_rows<W: Write + Seek>(
         out.write_all(qdata)?;
         out.seek(SeekFrom::Start(c_start + start as u64 * 4))?;
         let bytes = &mut channel_bytes[..count * 4];
-        for (dst, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(s_channel.iter()) {
+        for (dst, v) in bytes
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(s_channel.iter())
+        {
             dst.copy_from_slice(&v.to_le_bytes());
         }
         out.write_all(bytes)?;
@@ -431,10 +452,12 @@ mod tests {
                 let old = matrix::quantize_with_table_mode(
                     &raw,
                     dtype,
-                    n,
-                    k,
-                    bits,
-                    2,
+                    [n, k],
+                    Options {
+                        bits,
+                        threads: 2,
+                        refine: true,
+                    },
                     &lut,
                     if bits == Bits::Four {
                         Some(lut.clone())
@@ -442,7 +465,6 @@ mod tests {
                         None
                     },
                     fitted,
-                    true,
                 )
                 .unwrap();
                 let mut expected = old.qdata;
@@ -459,10 +481,12 @@ mod tests {
                         &mut Cursor::new(&raw),
                         &mut out,
                         &t,
-                        bits,
-                        3,
+                        Options {
+                            bits,
+                            threads: 3,
+                            refine: true,
+                        },
                         batch_rows * k * width,
-                        true,
                         |original, restored| {
                             for (&x, bytes) in original.iter().zip(
                                 raw[observed * k * width..(observed + 1) * k * width]
@@ -507,10 +531,12 @@ mod tests {
             &mut Cursor::new(&raw),
             &mut out,
             &t,
-            Bits::Six,
-            2,
+            Options {
+                bits: Bits::Six,
+                threads: 2,
+                refine: true,
+            },
             raw.len(),
-            true,
             |_, _| Ok(()),
         )
         .unwrap_err();
@@ -539,10 +565,12 @@ mod tests {
                 &mut Cursor::new(&raw),
                 &mut out,
                 &t,
-                bits,
-                2,
+                Options {
+                    bits,
+                    threads: 2,
+                    refine: false,
+                },
                 3 * k * 4,
-                false,
                 |_, _| Ok(()),
             )
             .unwrap();

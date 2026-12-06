@@ -502,7 +502,7 @@ fn write_source_matrix<W: Write + Seek>(
     refine: bool,
 ) -> io::Result<(bool, ErrorStats)> {
     if let Some(spec) = packed {
-        stream::write_int8_matrix(src, out, t, spec, bits, threads, refine, None)
+        stream::write_int8_matrix(src, out, t, spec, super::matrix::Options { bits, threads, refine }, None)
     } else {
         stream::write_matrix_mode(src, out, t, bits, threads, refine)
     }
@@ -1110,8 +1110,8 @@ mod tests {
         let mut decoded = Vec::new();
         view.read_to_end(&mut decoded).unwrap();
         assert_eq!(decoded.len() as u64, logical.bytes);
-        for (x, y) in decoded.chunks_exact(4).zip(&floats) {
-            assert!((f32::from_le_bytes(x.try_into().unwrap()) - y).abs() < 1e-4);
+        for (x, y) in decoded.as_chunks::<4>().0.iter().zip(&floats) {
+            assert!((f32::from_le_bytes(*x) - y).abs() < 1e-4);
         }
         // Small unaligned reads and seeking are part of the virtual reader contract.
         view.seek(SeekFrom::Start(1021)).unwrap();
@@ -1288,7 +1288,7 @@ mod tests {
                     let now = Instant::now();
                     let mut new = std::io::Cursor::new(Vec::new());
                     let (_, b) = stream::write_int8_matrix(
-                        &mut src, &mut new, t, &spec, bits, 2, false, None,
+                        &mut src, &mut new, t, &spec, super::super::matrix::Options { bits, threads: 2, refine: false }, None,
                     )
                     .unwrap();
                     new_times.push(now.elapsed().as_secs_f64() * 1000.);
@@ -1314,9 +1314,7 @@ mod tests {
                             &mut sink,
                             t,
                             &spec,
-                            bits,
-                            2,
-                            false,
+                            super::super::matrix::Options { bits, threads: 2, refine: false },
                             Some(&mut |x, y| {
                                 for (&x, &y) in x.iter().zip(y) {
                                     observed.add(x, y)?;

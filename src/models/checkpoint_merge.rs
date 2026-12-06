@@ -990,8 +990,8 @@ mod tests {
         f.seek(SeekFrom::Start(t.offset)).unwrap();
         let mut buf = vec![0; t.bytes as usize];
         f.read_exact(&mut buf).unwrap();
-        buf.chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        buf.as_chunks::<4>().0.iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect()
     }
     #[test]

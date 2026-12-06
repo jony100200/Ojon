@@ -59,8 +59,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let residual = read_book(&args[4], 65_552)?;
     let gram_bytes = read_book(&args[5], 16 * 128 * 128 * 4)?;
     let gram: Vec<f32> = gram_bytes
-        .chunks_exact(4)
-        .map(|v| f32::from_le_bytes(v.try_into().expect("fixed length")))
+        .as_chunks::<4>().0.iter()
+        .map(|v| f32::from_le_bytes(*v))
         .collect();
     let encoder = PleEncoder::from_books(&base, &residual, &gram)?;
     let mut file = File::open(&args[6])?;

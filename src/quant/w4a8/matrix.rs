@@ -9,6 +9,29 @@ use super::quantize::{
 
 pub(super) const CODEBOOK_SAMPLE_ELEMS: usize = 1 << 22;
 
+/// Shared quantization policy; copied by value, no heap allocation.
+#[derive(Clone, Copy)]
+pub(super) struct Options {
+    pub bits: Bits,
+    pub threads: usize,
+    pub refine: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RowKernel<'a> {
+    k: usize,
+    bits: Bits,
+    table: &'a [f32],
+    dtype: Option<RotDtype>,
+    refine: bool,
+}
+
+struct OutputSlices<'a> {
+    q: &'a mut [u8],
+    s: &'a mut [u8],
+    c: &'a mut [f32],
+}
+
 pub struct Packed {
     pub qdata: Vec<u8>,
     pub s_rel: Vec<u8>,
@@ -94,36 +117,34 @@ pub fn quantize_matrix(
             (c.table.clone(), Some(c.table), c.fitted)
         }
     };
-    quantize_with_table(src, dtype, n, k, bits, threads, &table, codebook, fitted)
+    quantize_with_table_mode(
+        src,
+        dtype,
+        [n, k],
+        Options {
+            bits,
+            threads,
+            refine: false,
+        },
+        &table,
+        codebook,
+        fitted,
+    )
 }
 
 /// Quantize a bounded row batch with the tensor-wide codebook.
-pub(super) fn quantize_with_table(
-    src: &[u8],
-    dtype: &str,
-    n: usize,
-    k: usize,
-    bits: Bits,
-    threads: usize,
-    table: &[f32],
-    codebook: Option<Vec<f32>>,
-    fitted: bool,
-) -> Result<Packed, String> {
-    quantize_with_table_mode(
-        src, dtype, n, k, bits, threads, table, codebook, fitted, false,
-    )
-}
 pub(super) fn quantize_with_table_mode(
     src: &[u8],
     dtype: &str,
-    n: usize,
-    k: usize,
-    bits: Bits,
-    threads: usize,
+    [n, k]: [usize; 2],
+    Options {
+        bits,
+        threads,
+        refine,
+    }: Options,
     table: &[f32],
     codebook: Option<Vec<f32>>,
     fitted: bool,
-    refine: bool,
 ) -> Result<Packed, String> {
     check_shape(n, k, bits)?;
     let width = super::numeric::source_width(dtype)
@@ -138,15 +159,19 @@ pub(super) fn quantize_with_table_mode(
     let mut s_channel = vec![0f32; n];
     quantize_rows_into(
         n,
-        k,
-        bits,
+        RowKernel {
+            k,
+            bits,
+            table,
+            dtype: Some(rot_dtype(dtype)),
+            refine,
+        },
         threads,
-        table,
-        Some(rot_dtype(dtype)),
-        refine,
-        &mut qdata,
-        &mut s_rel,
-        &mut s_channel,
+        OutputSlices {
+            q: &mut qdata,
+            s: &mut s_rel,
+            c: &mut s_channel,
+        },
         |r, row| load_row(src, width, dtype, r, k, row),
     );
     Ok(Packed {
@@ -159,17 +184,21 @@ pub(super) fn quantize_with_table_mode(
 }
 
 /// Quantize into caller-owned batch storage. None means the source already uses target ConvRot.
-pub(super) fn quantize_rows_into(
+fn quantize_rows_into(
     n: usize,
-    k: usize,
-    bits: Bits,
+    RowKernel {
+        k,
+        bits,
+        table,
+        dtype,
+        refine,
+    }: RowKernel<'_>,
     threads: usize,
-    table: &[f32],
-    dtype: Option<RotDtype>,
-    refine: bool,
-    qdata: &mut [u8],
-    s_rel: &mut [u8],
-    s_channel: &mut [f32],
+    OutputSlices {
+        q: qdata,
+        s: s_rel,
+        c: s_channel,
+    }: OutputSlices<'_>,
     load: impl Fn(usize, &mut [f32]) + Sync,
 ) {
     let row_bytes = k * bits.count() / 8;
@@ -224,14 +253,14 @@ impl WorkerScratch {
     fn run(
         &mut self,
         input: &[f32],
-        k: usize,
-        bits: Bits,
-        table: &[f32],
-        dtype: Option<RotDtype>,
-        refine: bool,
-        q: &mut [u8],
-        s: &mut [u8],
-        c: &mut [f32],
+        RowKernel {
+            k,
+            bits,
+            table,
+            dtype,
+            refine,
+        }: RowKernel<'_>,
+        OutputSlices { q, s, c }: OutputSlices<'_>,
     ) {
         let row_bytes = k * bits.count() / 8;
         let groups = k / GROUP;
@@ -324,14 +353,18 @@ impl BatchWorkers {
                     output.c.resize(count, 0.);
                     scratch.run(
                         &input[start * k..(start + count) * k],
-                        k,
-                        bits,
-                        &lut,
-                        dtype,
-                        refine,
-                        &mut output.q,
-                        &mut output.s,
-                        &mut output.c,
+                        RowKernel {
+                            k,
+                            bits,
+                            table: &lut,
+                            dtype,
+                            refine,
+                        },
+                        OutputSlices {
+                            q: &mut output.q,
+                            s: &mut output.s,
+                            c: &mut output.c,
+                        },
                     );
                     drop(input); // release before notifying the producer
                     if done.send(output).is_err() {
@@ -367,14 +400,14 @@ impl BatchWorkers {
         if let Some(local) = self.local.as_mut() {
             local.run(
                 &input[..count * self.k],
-                self.k,
-                self.bits,
-                &self.table,
-                self.dtype,
-                self.refine,
-                q,
-                s,
-                c,
+                RowKernel {
+                    k: self.k,
+                    bits: self.bits,
+                    table: &self.table,
+                    dtype: self.dtype,
+                    refine: self.refine,
+                },
+                OutputSlices { q, s, c },
             );
             return Ok(());
         }
@@ -439,15 +472,19 @@ mod worker_tests {
                         let mut oc = c.clone();
                         quantize_rows_into(
                             n,
-                            k,
-                            bits,
+                            RowKernel {
+                                k,
+                                bits,
+                                table: &table,
+                                dtype,
+                                refine: true,
+                            },
                             threads,
-                            &table,
-                            dtype,
-                            true,
-                            &mut oq,
-                            &mut os,
-                            &mut oc,
+                            OutputSlices {
+                                q: &mut oq,
+                                s: &mut os,
+                                c: &mut oc,
+                            },
                             |r, row| row.copy_from_slice(&input[r * k..(r + 1) * k]),
                         );
                         pool.run(&input, n, &mut q, &mut s, &mut c).unwrap();
