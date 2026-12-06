@@ -8,6 +8,7 @@ const DOCS: &[&str] = &[
     "recipes/README.md",
     "docs/MINIMAX_H3.md",
     "docs/ECHO_RUST_QUANT.md",
+    "docs/ple-gpu.md",
 ];
 const ROOTS: &[&str] = &[
     "_local",
