@@ -260,9 +260,7 @@ pub fn calibrate(
                     &mut convert::AuditSink::default(),
                     t,
                     &spec,
-                    bits,
-                    req.threads,
-                    refine,
+                    super::matrix::Options { bits, threads: req.threads, refine },
                     Some(&mut |a, b| out.observe(layer, a, b)),
                 )?
             } else {

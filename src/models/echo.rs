@@ -593,10 +593,10 @@ mod tests {
                 assert_eq!(out, [0xc7, 0x40]);
             }
             let decoded = decode_packed_row(&out, scales[0], 4, bits, "BF16").unwrap();
-            let source_values = original.chunks_exact(2)
+            let source_values = original.as_chunks::<2>().0.iter()
                 .map(|b| decode_float(b, "BF16").unwrap())
                 .collect::<Vec<_>>();
-            for (original, bytes) in source_values.iter().zip(decoded.chunks_exact(2)) {
+            for (original, bytes) in source_values.iter().zip(decoded.as_chunks::<2>().0.iter()) {
                 let value = decode_float(bytes, "BF16").unwrap();
                 let tolerance = if bits == Bits::Eight { 0.01 } else { 0.09 };
                 assert!((original - value).abs() < tolerance);

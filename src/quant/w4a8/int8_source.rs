@@ -290,7 +290,7 @@ impl Int8Reader<'_> {
                 hadamard::rotate_group(group, &mut self.scratch);
             }
         }
-        for (bytes, &v) in self.decoded.chunks_exact_mut(4).zip(&self.row) {
+        for (bytes, &v) in self.decoded.as_chunks_mut::<4>().0.iter_mut().zip(&self.row) {
             if !v.is_finite() {
                 return Err(invalid("nonfinite reconstructed weight"));
             }

@@ -396,8 +396,8 @@ pub(super) mod tests {
         let residual = fs::read(dir.join("adapted.book")).unwrap();
         let gram: Vec<f32> = fs::read(dir.join("head-projection-gram.f32"))
             .unwrap()
-            .chunks_exact(4)
-            .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+            .as_chunks::<4>().0.iter()
+            .map(|v| f32::from_le_bytes(*v))
             .collect();
         let encoder = PleEncoder::from_books(&base, &residual, &gram).unwrap();
         let decoder = PleDecoder::from_books(&base, &residual).unwrap();
