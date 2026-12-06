@@ -613,7 +613,7 @@ fn merge_stream(
         let weights = r.tensor_weights.get(&e.name).unwrap_or(&p.weights);
         let sum = weights.iter().sum::<f64>();
         let (sa, sb, fallback) = if r.method == Method::Slerp {
-            spherical(&p, e, &mut inputs, &mut buffers, weights[0])?
+            spherical(p, e, &mut inputs, &mut buffers, weights[0])?
         } else {
             (0., 0., false)
         };
@@ -622,7 +622,7 @@ fn merge_stream(
         }
         let mut trims = if r.method == Method::Ties {
             trim_ranks(
-                &p,
+                p,
                 e,
                 &mut inputs,
                 &mut buffers,
@@ -633,7 +633,7 @@ fn merge_stream(
             Vec::new()
         };
         let factors = if r.method == Method::Spectral {
-            spectral_factors(r, &p, e, &mut inputs, &mut buffers, weights)?
+            spectral_factors(r, p, e, &mut inputs, &mut buffers, weights)?
         } else {
             Vec::new()
         };
@@ -749,7 +749,7 @@ fn merge_stream(
             return Err(bad("input changed during merge"));
         }
     }
-    let mut receipt = plan_json(r, &p);
+    let mut receipt = plan_json(r, p);
     receipt["schema"] = json!("ojon.checkpoint_merge_receipt.v1");
     receipt["status"] = json!("MERGED_NOT_EVALUATED");
     receipt["output_bytes"] = json!(p.bytes);

@@ -8,6 +8,7 @@
 //!   5. KLD of every candidate against the high-precision GGUF on held-out text
 //!   6. each configured test command on each candidate (writes a metrics JSON)
 //!   7. `quality::recommend` picks the smallest candidate within tolerance, or none
+//!
 //! Every stage is resumable: finished outputs are recorded in `pipeline-state.json` with their sha256
 //! and skipped on rerun. Nothing here simulates inference; tests are real external commands.
 
@@ -72,7 +73,7 @@ pub fn load_pipeline_config(path: &Path) -> io::Result<PipelineConfig> {
     for t in &tests {
         s(t, "name")?;
         s(t, "metric")?;
-        if t.get("command").and_then(Value::as_array).map_or(true, |c| c.is_empty()) {
+        if t.get("command").and_then(Value::as_array).is_none_or(|c| c.is_empty()) {
             return Err(invalid("each test needs a non-empty `command` array"));
         }
     }
@@ -134,7 +135,7 @@ impl State {
     /// A stage is done when it was recorded and every recorded file still has its hash.
     fn is_done(&self, key: &str) -> bool {
         let Some(v) = self.done.get(key) else { return false };
-        v.get("files").and_then(Value::as_array).map_or(true, |files| {
+        v.get("files").and_then(Value::as_array).is_none_or(|files| {
             files.iter().all(|f| {
                 let p = PathBuf::from(f["path"].as_str().unwrap_or_default());
                 p.is_file() && sha256_file(&p).ok().as_deref() == f["sha256"].as_str()

@@ -58,8 +58,8 @@ impl PleDecoder {
                     .get(cursor..cursor + 64)
                     .ok_or_else(|| invalid("truncated metric"))?;
                 if metric
-                    .chunks_exact(4)
-                    .any(|x| !f32::from_le_bytes([x[0], x[1], x[2], x[3]]).is_finite())
+                    .as_chunks::<4>().0.iter()
+                    .any(|x| !f32::from_le_bytes(*x).is_finite())
                 {
                     return Err(invalid("nonfinite projection metric"));
                 }
@@ -69,7 +69,7 @@ impl PleDecoder {
                     .get(cursor..cursor + bytes)
                     .ok_or_else(|| invalid("truncated centers"))?;
                 let mut centers = Vec::with_capacity(1 << bits);
-                for row in encoded.chunks_exact(8) {
+                for row in encoded.as_chunks::<8>().0 {
                     let center = std::array::from_fn(|i| {
                         f16_to_f32(u16::from_le_bytes([row[2 * i], row[2 * i + 1]]))
                     });
@@ -89,12 +89,12 @@ impl PleDecoder {
             return Err(invalid("unexpected base dictionary suffix"));
         }
         let residual: Vec<f32> = residual[16..]
-            .chunks_exact(2)
-            .map(|x| f16_to_f32(u16::from_le_bytes([x[0], x[1]])))
+            .as_chunks::<2>().0.iter()
+            .map(|x| f16_to_f32(u16::from_le_bytes(*x)))
             .collect();
         if residual.iter().any(|v| !v.is_finite())
             || residual
-                .chunks_exact(16 * 32)
+                .as_chunks::<{16 * 32}>().0.iter()
                 .any(|g| g[..32].iter().any(|&x| x != 0.0))
         {
             return Err(invalid("invalid residual center"));

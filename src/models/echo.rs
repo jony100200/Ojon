@@ -299,7 +299,7 @@ fn quantize_rows(
                 writer.write_all(&[q as u8])?;
             }
         } else {
-            for pair in values.chunks_exact(2) {
+            for pair in values.as_chunks::<2>().0 {
                 let normalized = |v: f32| {
                     if max_abs == 0.0 {
                         0.0
@@ -326,7 +326,7 @@ pub fn decode_packed_row(
     bits: Bits,
     target_dtype: &str,
 ) -> io::Result<Vec<u8>> {
-    if cols == 0 || (bits == Bits::Four && cols % 2 != 0) {
+    if cols == 0 || (bits == Bits::Four && !cols.is_multiple_of(2)) {
         return Err(invalid("packed Echo row needs a nonzero, even column count for INT4"));
     }
     if !scale.is_finite() || scale <= 0.0 {
@@ -394,7 +394,7 @@ impl PackedEchoReader {
             || scales.dtype != "F32" || scales.shape != [loc.shape[0]]
             || loc.bytes != expected_data_bytes || scales.bytes != expected_scale_bytes
             || row_bytes > 16 * 1024 * 1024
-            || (self.bits == Bits::Four && logical_cols % 2 != 0)
+            || (self.bits == Bits::Four && !logical_cols.is_multiple_of(2))
         {
             return Err(bad("packed Echo weight/scale shape or precision mismatch"));
         }
@@ -630,7 +630,7 @@ mod tests {
                 bytes: 64,
             },
         ];
-        let original = vec![0x80u8, 0x3f].repeat(32);
+        let original = [0x80u8, 0x3f].repeat(32);
         let mut file = File::create(&src).unwrap();
         file.write_all(&header(&entries, &Map::new())).unwrap();
         file.write_all(&original).unwrap();

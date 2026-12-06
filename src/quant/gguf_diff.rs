@@ -20,7 +20,7 @@ pub fn tensor_bytes(t: &GgufTensor) -> Option<u64> {
     if block_elements == 0 {
         return None;
     }
-    Some((t.elements / block_elements) as u64 * block_bytes)
+    Some((t.elements / block_elements) * block_bytes)
 }
 
 /// One row per tensor name present in either list, sorted by name.

@@ -328,7 +328,7 @@ pub(crate) mod tests {
             b.extend(offset.to_le_bytes());
             offset += (elems * 4).div_ceil(32) * 32;
         }
-        while b.len() % 32 != 0 { b.push(0); }
+        while !b.len().is_multiple_of(32) { b.push(0); }
         b.extend(vec![0u8; offset.max(32) as usize]);
         fs::File::create(path).unwrap().write_all(&b).unwrap();
     }

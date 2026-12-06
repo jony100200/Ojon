@@ -580,13 +580,12 @@ pub(crate) fn prepare_abliteration_with_recipe(
             unit_direction(entry, rows)?
         };
         let input_direction = input_projection(entry, cols)?;
-        if input_direction.is_some() {
-            if lora.is_some() || preserve_row_norms {
+        if input_direction.is_some()
+            && (lora.is_some() || preserve_row_norms) {
                 return Err(invalid(
                     "input projection requires a directional edit with preserve_row_norms=false",
                 ));
             }
-        }
         edits.push(Edit {
             tensor: name.to_owned(),
             offset: start + 8 + header_len,

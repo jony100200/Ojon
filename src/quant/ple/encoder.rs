@@ -208,7 +208,7 @@ impl PleEncoder {
         let d: Row = std::array::from_fn(|i| (x[i] - y[i]) / s);
         let mut ids = [0; 4];
         let mut v = [0.0; ROW_DIM];
-        for j in 0..4 {
+        for (j, id) in ids.iter_mut().enumerate() {
             let off = j * 32;
             let target = std::array::from_fn(|i| {
                 (0..32)
@@ -218,15 +218,15 @@ impl PleEncoder {
                     })
                     .sum()
             });
-            ids[j] = self.pick_residual(h, j, &target);
+            *id = self.pick_residual(h, j, &target);
             for k in 0..32 {
-                v[off + k] += self.residual_center(h, j, ids[j])[k];
+                v[off + k] += self.residual_center(h, j, *id)[k];
             }
         }
         for _ in 0..2 {
-            for j in 0..4 {
+            for (j, current) in ids.iter_mut().enumerate() {
                 let off = j * 32;
-                let old = self.residual_center(h, j, ids[j]);
+                let old = self.residual_center(h, j, *current);
                 let target = std::array::from_fn(|i| {
                     (0..ROW_DIM)
                         .map(|k| f64::from(g[(off + i) * ROW_DIM + k]) * f64::from(d[k] - v[k]))
@@ -242,7 +242,7 @@ impl PleEncoder {
                 for k in 0..32 {
                     v[off + k] += c[k] - old[k];
                 }
-                ids[j] = id;
+                *current = id;
             }
         }
         ids

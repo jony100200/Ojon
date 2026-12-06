@@ -22,7 +22,7 @@ pub fn header(entries: &[Entry], metadata: &Map<String, Value>) -> Vec<u8> {
         off += e.bytes;
     }
     let mut body = serde_json::to_vec(&Value::Object(root)).expect("header serializes");
-    while body.len() % 8 != 0 {
+    while !body.len().is_multiple_of(8) {
         body.push(b' ');
     }
     let mut out = (body.len() as u64).to_le_bytes().to_vec();

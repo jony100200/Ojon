@@ -2006,14 +2006,14 @@ print(f'Comfy-Kitchen eager W4A8 interop PASS; tensor={name}; relative weight er
             .iter()
             .map(|name| Entry {
                 name: (*name).into(),
-                dtype: "F32".into(),
+                dtype: "F32",
                 shape: vec![2, 256],
                 bytes: data.len() as u64,
             })
             .collect();
         entries.push(Entry {
             name: "untouched.blob".into(),
-            dtype: "U8".into(),
+            dtype: "U8",
             shape: vec![extra.len()],
             bytes: extra.len() as u64,
         });

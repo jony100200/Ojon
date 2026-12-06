@@ -344,8 +344,8 @@ fn quantize_block_q6(x: &[f32], out: &mut [u8]) {
 
 /// Quantize one row (`x.len()` a multiple of 256) into `out` (`kind.row_bytes(x.len())` bytes).
 pub fn quantize_row(kind: KQuant, x: &[f32], out: &mut [u8]) {
-    assert!(x.len() % QK_K == 0 && out.len() == kind.row_bytes(x.len()), "row shape");
-    for (xb, ob) in x.chunks_exact(QK_K).zip(out.chunks_exact_mut(kind.block_bytes())) {
+    assert!(x.len().is_multiple_of(QK_K) && out.len() == kind.row_bytes(x.len()), "row shape");
+    for (xb, ob) in x.as_chunks::<QK_K>().0.iter().zip(out.chunks_exact_mut(kind.block_bytes())) {
         match kind {
             KQuant::Q4K => quantize_block_k45(xb, false, ob),
             KQuant::Q5K => quantize_block_k45(xb, true, ob),
@@ -356,7 +356,7 @@ pub fn quantize_row(kind: KQuant, x: &[f32], out: &mut [u8]) {
 
 /// Inverse of [`quantize_row`], used by tests and parity checks.
 pub fn dequantize_row(kind: KQuant, data: &[u8], out: &mut [f32]) {
-    for (ob, yb) in data.chunks_exact(kind.block_bytes()).zip(out.chunks_exact_mut(QK_K)) {
+    for (ob, yb) in data.chunks_exact(kind.block_bytes()).zip(out.as_chunks_mut::<QK_K>().0.iter_mut()) {
         match kind {
             KQuant::Q4K | KQuant::Q5K => dequant_k45(ob, kind == KQuant::Q5K, yb),
             KQuant::Q6K => dequant_q6(ob, yb),
@@ -447,7 +447,7 @@ mod tests {
 
     #[test]
     fn half_conversion_roundtrips_representable_values() {
-        for v in [0.0f32, 1.0, -2.5, 0.000061035156, 65504.0, 0.333251953125] {
+        for v in [0.0f32, 1.0, -2.5, 0.000061035156, 65504.0, 0.333_251_95] {
             assert_eq!(f16_to_f32(f32_to_f16(v)), v);
         }
         assert_eq!(f32_to_f16(1.0e-9), 0);
