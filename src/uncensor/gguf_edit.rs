@@ -477,8 +477,8 @@ mod tests {
         let mut data = [0u8; 16];
         file.read_exact(&mut data).unwrap();
         let numbers = data
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>().0.iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect::<Vec<_>>();
         assert_eq!(numbers, [0.0, 0.0, 0.0, 2.0]);
         assert!(run_gguf_abliteration(&plan, |_| {}).is_err());
@@ -531,8 +531,8 @@ mod tests {
         let mut data = [0u8; 8];
         file.read_exact(&mut data).unwrap();
         let numbers = data
-            .chunks_exact(2)
-            .map(|b| f32::from_bits((u16::from_le_bytes(b.try_into().unwrap()) as u32) << 16))
+            .as_chunks::<2>().0.iter()
+            .map(|b| f32::from_bits((u16::from_le_bytes(*b) as u32) << 16))
             .collect::<Vec<_>>();
         assert_eq!(numbers, [0.0, 0.0, 0.0, 2.0]);
         fs::remove_dir_all(dir).unwrap();
@@ -572,8 +572,8 @@ mod tests {
         let mut buf = [0u8; 16];
         f.read_exact(&mut buf).unwrap();
         let values = buf
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>().0.iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect::<Vec<_>>();
         // Protected output direction e1: first row exactly unchanged.
         // Orthogonal input e1: first column exactly unchanged;
@@ -608,8 +608,8 @@ mod tests {
         let mut buf = [0u8; 16];
         f.read_exact(&mut buf).unwrap();
         let v = buf
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>().0.iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect::<Vec<_>>();
         // W = diag(2,2), d=e1, input v=(1,1)/sqrt(2).
         // d^T W v = sqrt(2), hence delta = outer(e1,[1,1]).
