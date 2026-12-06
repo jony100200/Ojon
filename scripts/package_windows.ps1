@@ -1,4 +1,4 @@
-# Builds Ojon and makes a Windows zip: both programs, the bundled data, the guides,
+# Builds Ojon and makes a Windows zip: all five programs, bundled data, guides,
 # and a per-user installer. Output: dist\Ojon-<version>-windows-x64.zip
 #
 #   pwsh scripts\package_windows.ps1            # build, then package
@@ -9,40 +9,47 @@
 param(
     [int]$Jobs = 2,
     [switch]$SkipBuild,
-    [string]$OutDir
+    [string]$OutDir,
+    [string]$TargetDir
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
-$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }
+if (-not $TargetDir) {
+    $meta = cargo metadata --offline --locked --no-deps --format-version 1
+    if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
+    $TargetDir = ($meta | ConvertFrom-Json).target_directory
+}
 if (-not $OutDir) { $OutDir = Join-Path $root "dist" }
 
 $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 if (-not $SkipBuild) {
-    cargo build --release --locked --features gui --bin ojon --bin ojon-gui -j $Jobs
+    cargo build --release --locked --features gui --bins -j $Jobs
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 }
 
 $name = "Ojon-$version-windows-x64"
 $stage = Join-Path $OutDir $name
-if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+$zip = Join-Path $OutDir "$name.zip"
+if ((Test-Path $stage) -or (Test-Path $zip) -or (Test-Path "$zip.sha256")) {
+    throw "Release destination already exists; choose a fresh OutDir"
+}
 New-Item -ItemType Directory -Force $stage | Out-Null
 
-foreach ($exe in "ojon.exe", "ojon-gui.exe") {
-    $built = Join-Path $targetDir "release\$exe"
+foreach ($exe in "ojon.exe", "ojon-gui.exe", "ojon_encoder_int8.exe", "ojon_ple_encode.exe", "ojon_ple_pack.exe") {
+    $built = Join-Path $TargetDir "release\$exe"
     if (-not (Test-Path $built)) { throw "$exe is not built: run without -SkipBuild" }
     Copy-Item $built $stage
 }
-Copy-Item (Join-Path $root "data") $stage -Recurse
-Copy-Item (Join-Path $root "docs") $stage -Recurse
-Copy-Item (Join-Path $root "recipes") $stage -Recurse
-Copy-Item (Join-Path $root "ROADMAP.md") $stage
-Copy-Item (Join-Path $root "assets") $stage -Recurse
-Copy-Item (Join-Path $root "LICENSE"), (Join-Path $root "README.md"), (Join-Path $root "USER_GUIDE.md") $stage
-Copy-Item (Join-Path $root "packaging\windows\*") $stage
-
-$zip = Join-Path $OutDir "$name.zip"
-if (Test-Path $zip) { Remove-Item $zip -Force }
+# Package tracked resources only; never copy an entire dirty development directory.
+$files = git ls-files -- data docs recipes assets packaging/windows ROADMAP.md LICENSE README.md USER_GUIDE.md
+if ($LASTEXITCODE -ne 0) { throw "git ls-files failed" }
+foreach ($file in $files) {
+    $relative = $file -replace '^packaging/windows/', ''
+    $destination = Join-Path $stage $relative
+    New-Item -ItemType Directory -Force (Split-Path $destination) | Out-Null
+    Copy-Item -LiteralPath (Join-Path $root $file) -Destination $destination
+}
 Compress-Archive -Path $stage -DestinationPath $zip
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
 Set-Content -Path "$zip.sha256" -Value "$hash  $name.zip" -Encoding ascii

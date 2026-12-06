@@ -54,6 +54,22 @@ cargo run --release --locked --bin ojon -- backends
 
 Use `cargo run --release --locked --bin ojon -- --help` for the complete command reference.
 
+## Advanced v0.3.0 tools
+
+Use the existing GGUF plan/run workflow with the explicit `--recompress` scope (`experts`, `ple`, `experts+ple`, or Qwen4-specific `ple-q5_0` / `experts+ple-q5_0`). Choose Q4_K_M, Q5_K_M or Q6_K and a compatible llama-quantize backend. Recompression is lossy against an already-quantized input; Ojon verifies the intended output tensor layout and exact bytes of unselected tensors, not model intelligence.
+
+The native embedding converter accepts explicit BF16 token embedding tensor names and writes a new checkpoint with rowwise INT8 weights and F32 scales for the compatible ComfyUI loader:
+
+```sh
+ojon_encoder_int8 original.safetensors smaller.safetensors model.encoder.embed_tokens.weight --confirm
+```
+
+The example tensor name applies only to matching checkpoints. Inspect your model first. The converter verifies reconstruction error and preserves other tensor data; independently test the output in its runtime.
+
+The package also includes `ojon_ple_encode` and `ojon_ple_pack` for specialized PQ25 workflows. See [PQ25 GPU guide](docs/ple-gpu.md) for requirements; GPU workers and codebooks are not bundled. Use the exact verified codebooks and a compatible runtime.
+
+See `ojon --help` for measured candidate selection using `hybrid-select`. Supplied evidence must use comparable task suites, hardware and run settings.
+
 ## Inspect a model
 
 ```bash

@@ -4,7 +4,7 @@
 
 Our goal is to help people run useful AI models on the hardware they already own. Smaller files are only worthwhile if the model still does the job.
 
-## Available now — v0.2
+## Available now — v0.3
 
 - Quantize compatible full-precision models and recompress supported existing quantized models without downloading the original BF16 checkpoint.
 - Choose W4A8, W6A8 or a mixed-precision map for supported diffusion checkpoints; use measured GGUF recipes for supported language models.
@@ -15,6 +15,12 @@ Our goal is to help people run useful AI models on the hardware they already own
 - Use the Windows desktop application, command line or an agent-driven workflow.
 
 **Measured example:** RelayVSR x2 INT8 was reduced from 5.163 GB to 3.775 GB (26.88% smaller) and both versions generated video on Intel Arc Pro B60. The [recipe](recipes/README.md#relayvsr-x2--balanced-mixed-precision) reproduces the tested precision selection.
+
+## Experimental: not production model formats
+
+- Trellis tile and matrix reference encoding.
+- Independently decodable conditional-memory rows.
+- Model-specific PQ25 acceleration and additional packed runtime qualification.
 
 ## Next — make optimization easier
 

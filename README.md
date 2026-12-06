@@ -36,6 +36,15 @@ Local AI model compression, quantization and uncensoring by Kalponic Studio.
 
 Smaller files do not automatically mean lower runtime VRAM, faster generation or unchanged quality. Model architecture, loader, hardware and task all matter.
 
+## New in v0.3.0
+
+- Explicit selective GGUF recompression of eligible expert and per-layer embedding tensors, with byte-exact preservation of unselected weights.
+- Native Rust BF16 embedding-to-INT8 conversion for compatible ComfyUI encoder checkpoints.
+- PQ25 PLE reference encoding and verified GGUF assembly, with optional separately built CUDA/Intel workers.
+- Expanded measured recipe selection and balanced quality, memory, size and speed gates.
+
+Trellis and conditional-memory reference codecs are experimental library components, not production model formats. Optional GPU workers, model-specific runtimes and full task-quality validation remain separate requirements.
+
 ## What Ojon can do
 
 | Capability |  Benefits |
@@ -108,7 +117,7 @@ Build from source:
 ```sh
 git clone https://github.com/jony100200/Ojon.git
 cd Ojon
-cargo build --release --locked --features gui --bin ojon --bin ojon-gui
+cargo build --release --locked --features gui --bins
 ```
 
 ## Recipes
