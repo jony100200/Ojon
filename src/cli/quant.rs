@@ -1399,6 +1399,37 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
             }
             Ok(true)
         }
+        "hybrid-select" => {
+            let file = PathBuf::from(next_argument(&mut args, "quality evidence JSON file")?);
+            let mut baseline_bytes = None;
+            let mut min_saving_pct = 5.0;
+            let mut min_speed_ratio = 0.85;
+            while let Some(arg) = args.next() {
+                match arg.to_str() {
+                    Some("--baseline-bytes") => {
+                        baseline_bytes = Some(next_argument(&mut args, "baseline bytes")?
+                            .to_string_lossy().parse::<u64>().map_err(|_| invalid("invalid baseline bytes"))?);
+                    }
+                    Some("--min-saving-percent") => {
+                        min_saving_pct = next_argument(&mut args, "minimum saving percent")?
+                            .to_string_lossy().parse::<f64>().map_err(|_| invalid("invalid saving percent"))?;
+                    }
+                    Some("--speed-ratio") => {
+                        min_speed_ratio = next_argument(&mut args, "minimum speed ratio")?
+                            .to_string_lossy().parse::<f64>().map_err(|_| invalid("invalid speed ratio"))?;
+                    }
+                    Some("--json") => {}
+                    _ => return Err(invalid("unknown hybrid-select option")),
+                }
+            }
+            let report = parse_quality_report(&file)?;
+            let result = ojon_backend::quality::recommend_balanced_hybrid(
+                &report, baseline_bytes.ok_or_else(|| invalid("--baseline-bytes is required"))?,
+                min_saving_pct, min_speed_ratio,
+            )?;
+            println!("{result}");
+            Ok(true)
+        }
         "recommend" => {
             let file = PathBuf::from(next_argument(&mut args, "quality evidence JSON file")?);
             let json = match args.next() {
@@ -2130,7 +2161,11 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
             println!("status: CONVERTER_EXITED_SUCCESSFULLY");
             println!("output: {}", result.output.display());
             println!("output_bytes: {}", result.output_info.file_bytes);
-            println!("verification: GGUF_METADATA_AND_TENSOR_CATALOG_ONLY");
+            if plan.recompression_summary().is_some() {
+                println!("verification: EXACT_TENSOR_LAYOUT_AND_UNSELECTED_PAYLOAD_BYTES");
+            } else {
+                println!("verification: GGUF_METADATA_AND_TENSOR_CATALOG_ONLY");
+            }
             println!("runtime_load_test: NOT_RUN");
             println!("task_quality_test: NOT_RUN");
             if let Some(path) = result.receipt {
