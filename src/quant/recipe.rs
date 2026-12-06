@@ -42,6 +42,8 @@ const NL: &str = "\n";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TensorClass {
     TokenEmbd,
+    LayerTokenEmbd,
+    PleProjection,
     Output,
     AttnQk,
     AttnVo,
@@ -58,8 +60,10 @@ pub enum TensorClass {
 }
 
 impl TensorClass {
-    pub const ALL: [TensorClass; 14] = [
+    pub const ALL: [TensorClass; 16] = [
         TensorClass::TokenEmbd,
+        TensorClass::LayerTokenEmbd,
+        TensorClass::PleProjection,
         TensorClass::Output,
         TensorClass::AttnQk,
         TensorClass::AttnVo,
@@ -78,8 +82,10 @@ impl TensorClass {
     /// Classes whose precision the search may lower. Routers stay at the
     /// converter default (llama.cpp keeps them high precision on purpose) and
     /// `Other` is norms, biases and 1-D tensors that are never quantized.
-    pub const SEARCHED: [TensorClass; 12] = [
+    pub const SEARCHED: [TensorClass; 14] = [
         TensorClass::TokenEmbd,
+        TensorClass::LayerTokenEmbd,
+        TensorClass::PleProjection,
         TensorClass::Output,
         TensorClass::AttnQk,
         TensorClass::AttnVo,
@@ -98,6 +104,8 @@ impl TensorClass {
     pub fn name(self) -> &'static str {
         match self {
             TensorClass::TokenEmbd => "token_embd",
+            TensorClass::LayerTokenEmbd => "layer_token_embd",
+            TensorClass::PleProjection => "ple_projection",
             TensorClass::Output => "output",
             TensorClass::AttnQk => "attn_qk",
             TensorClass::AttnVo => "attn_vo",
@@ -124,18 +132,20 @@ impl TensorClass {
     pub fn pattern(self) -> &'static str {
         match self {
             TensorClass::TokenEmbd => r"^token_embd\.weight$",
+            TensorClass::LayerTokenEmbd => r"^per_layer_token_embd\.weight$",
+            TensorClass::PleProjection => r"\.ple_(key|value)\.weight$",
             TensorClass::Output => r"^output\.weight$",
-            TensorClass::AttnQk => r"\.attn_(q|k|qkv)\.weight$",
+            TensorClass::AttnQk => r"\.attn_(q|k|qkv|qkv_gate)\.weight$",
             TensorClass::AttnVo => r"\.attn_(v|output)\.weight$",
             TensorClass::FfnGateUp => r"^blk\.\d+\.ffn_(gate|up)\.weight$",
             TensorClass::FfnDown => r"^blk\.\d+\.ffn_down\.weight$",
             TensorClass::ExpertGateUp => r"\.ffn_(gate|up|gate_up)_exps\.weight$",
             TensorClass::ExpertDown => r"\.ffn_down_exps\.weight$",
-            TensorClass::SharedExpert => r"_shexp\.weight$",
-            TensorClass::Router => r"\.ffn_gate_inp\.weight$",
+            TensorClass::SharedExpert => r"\.ffn_(up|gate|down)_shexp\.weight$",
+            TensorClass::Router => r"\.ffn_gate_inp(_shexp)?\.weight$",
             TensorClass::AttnGate => r"\.attn_gate\.weight$",
             // Only the gated-DeltaNet matmuls; ssm_conv1d/ssm_a/ssm_dt/ssm_norm stay F32.
-            TensorClass::Ssm => r"\.ssm_(out|alpha|beta)\.weight$",
+            TensorClass::Ssm => r"\.ssm_(out|alpha|beta|beta_alpha)\.weight$",
             // The MTP head's only matmul; its norms are 1-D.
             TensorClass::Mtp => r"\.nextn\.eh_proj\.weight$",
             TensorClass::Other => r"$^",
@@ -161,20 +171,26 @@ impl TensorClass {
         if base.ends_with(".attn_gate") {
             return TensorClass::AttnGate;
         }
-        if base.ends_with(".ssm_out") || base.ends_with(".ssm_alpha") || base.ends_with(".ssm_beta") {
+        if base.ends_with(".ssm_out") || base.ends_with(".ssm_alpha") || base.ends_with(".ssm_beta") || base.ends_with(".ssm_beta_alpha") {
             return TensorClass::Ssm;
         }
         if base == "token_embd" {
             return TensorClass::TokenEmbd;
         }
+        if base == "per_layer_token_embd" {
+            return TensorClass::LayerTokenEmbd;
+        }
         if base == "output" {
             return TensorClass::Output;
         }
-        if base.ends_with("_shexp") {
+        if base.ends_with(".ffn_gate_inp") || base.ends_with(".ffn_gate_inp_shexp") {
+            return TensorClass::Router;
+        }
+        if base.ends_with(".ffn_up_shexp") || base.ends_with(".ffn_gate_shexp") || base.ends_with(".ffn_down_shexp") {
             return TensorClass::SharedExpert;
         }
-        if base.ends_with(".ffn_gate_inp") {
-            return TensorClass::Router;
+        if base.ends_with(".ple_key") || base.ends_with(".ple_value") {
+            return TensorClass::PleProjection;
         }
         if base.ends_with(".ffn_down_exps") {
             return TensorClass::ExpertDown;
@@ -185,7 +201,7 @@ impl TensorClass {
         {
             return TensorClass::ExpertGateUp;
         }
-        if base.ends_with(".attn_q") || base.ends_with(".attn_k") || base.ends_with(".attn_qkv") {
+        if base.ends_with(".attn_q") || base.ends_with(".attn_k") || base.ends_with(".attn_qkv") || base.ends_with(".attn_qkv_gate") {
             return TensorClass::AttnQk;
         }
         if base.ends_with(".attn_v") || base.ends_with(".attn_output") {
@@ -208,13 +224,13 @@ impl TensorClass {
         match self {
             // The MTP head drafts tokens for speculative decoding; a degraded head
             // costs speed that a size win must not hide.
-            TensorClass::TokenEmbd | TensorClass::Output | TensorClass::SharedExpert | TensorClass::Mtp => {
+            TensorClass::TokenEmbd | TensorClass::LayerTokenEmbd | TensorClass::Output | TensorClass::SharedExpert | TensorClass::Mtp => {
                 "q4_k"
             }
             TensorClass::AttnVo => "q3_k",
             // Unsloth UD-Q4_K_XL of Qwen3.8-27B keeps ssm_out/alpha/beta at Q8_0:
             // a conservative floor until our own per-tensor KLD says otherwise.
-            TensorClass::Ssm => "q5_k",
+            TensorClass::Ssm | TensorClass::PleProjection => "q5_k",
             _ => "iq2_s",
         }
     }
@@ -476,7 +492,7 @@ pub fn boundary_blocks(tensors: &[GgufTensor]) -> Option<(Vec<u32>, Vec<u32>)> {
 /// A class pattern restricted to specific blocks. Only meaningful for classes
 /// that live inside `blk.N.`; embeddings and the output head return None.
 pub fn block_pattern(class: TensorClass, blocks: &[u32]) -> Option<String> {
-    if blocks.is_empty() || matches!(class, TensorClass::TokenEmbd | TensorClass::Output | TensorClass::Router | TensorClass::Other) {
+    if blocks.is_empty() || matches!(class, TensorClass::TokenEmbd | TensorClass::LayerTokenEmbd | TensorClass::Output | TensorClass::Router | TensorClass::Other) {
         return None;
     }
     let alt = blocks.iter().map(u32::to_string).collect::<Vec<_>>().join("|");
@@ -623,6 +639,37 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_fused_matrices_are_not_unclassified() {
+        assert_eq!(TensorClass::of_name("blk.0.attn_qkv_gate.weight"), TensorClass::AttnQk);
+        assert_eq!(TensorClass::of_name("blk.0.ssm_beta_alpha.weight"), TensorClass::Ssm);
+        assert_eq!(TensorClass::of_name("blk.0.ple_conv1d.weight"), TensorClass::Other);
+        assert_eq!(TensorClass::of_name("blk.0.ple_key.weight"), TensorClass::PleProjection);
+        assert_eq!(TensorClass::of_name("blk.0.ple_value.weight"), TensorClass::PleProjection);
+        assert_eq!(TensorClass::of_name("blk.0.ffn_gate_inp_shexp.weight"), TensorClass::Router);
+        assert_eq!(TensorClass::PleProjection.floor(), "q5_k");
+        assert!(!TensorClass::SEARCHED.contains(&TensorClass::Router));
+        assert_eq!(TensorClass::of_name("blk.0.hc_attn_norm.weight"), TensorClass::Other);
+        assert_eq!(TensorClass::of_name("blk.0.indexer.q_proj.weight"), TensorClass::Other);
+        assert!(TensorClass::AttnQk.pattern().contains("qkv_gate"));
+        assert!(TensorClass::Ssm.pattern().contains("beta_alpha"));
+    }
+
+    #[test]
+    fn per_layer_embedding_has_independent_precision() {
+        let table = t("per_layer_token_embd.weight", &[256, 4096]);
+        let token = t("token_embd.weight", &[256, 4096]);
+        assert_eq!(TensorClass::of(&table), TensorClass::LayerTokenEmbd);
+        assert_eq!(TensorClass::of(&token), TensorClass::TokenEmbd);
+        assert_eq!(TensorClass::LayerTokenEmbd.pattern(), r"^per_layer_token_embd\.weight$");
+        assert_eq!(TensorClass::parse("layer_token_embd"), Some(TensorClass::LayerTokenEmbd));
+        assert!(block_pattern(TensorClass::LayerTokenEmbd, &[0]).is_none());
+        let present = class_elements(&[table, token]);
+        assert_eq!(present.len(), 2);
+        let probes = probe_matrix("q6_k", &present, "q4_k").unwrap();
+        assert!(probes.iter().any(|p| p.class == TensorClass::LayerTokenEmbd && p.level == "q4_k"));
+    }
+
+    #[test]
     fn qwen35_hybrid_and_mtp_tensors_get_their_own_classes() {
         // Names read from Unsloth's Qwen3.8-27B UD-Q4_K_XL GGUF (2026-11-03).
         assert_eq!(TensorClass::of_name("blk.3.attn_gate.weight"), TensorClass::AttnGate);
@@ -664,6 +711,25 @@ mod tests {
         let present = class_elements(&moe_model());
         let probes = probe_matrix("q5_k", &present, "iq4_xs").unwrap();
         assert!(probes.iter().all(|p| ladder_index(p.level).unwrap() >= ladder_index("iq4_xs").unwrap()));
+    }
+
+    #[test]
+    fn high_reference_keeps_sensitive_tensors_and_lowers_others() {
+        use TensorClass::{AttnVo, ExpertGateUp, LayerTokenEmbd};
+        let present = BTreeMap::from([(AttnVo, 65536), (ExpertGateUp, 1048576), (LayerTokenEmbd, 262144)]);
+        let measured = [
+            Measured { class: ExpertGateUp, level: "q6_k", mean_kld: 0.010 },
+            Measured { class: ExpertGateUp, level: "q5_k", mean_kld: 0.010 },
+            Measured { class: ExpertGateUp, level: "q4_k", mean_kld: 0.011 },
+            Measured { class: LayerTokenEmbd, level: "q6_k", mean_kld: 0.010 },
+            Measured { class: LayerTokenEmbd, level: "q5_k", mean_kld: 0.100 },
+            Measured { class: AttnVo, level: "q6_k", mean_kld: 0.100 },
+        ];
+        let recipe = select_recipe("q8_0", &present, 0.010, &measured, 0.002).unwrap();
+        assert_eq!(recipe.levels[&AttnVo], "q8_0");
+        assert_eq!(recipe.levels[&LayerTokenEmbd], "q6_k");
+        assert_eq!(recipe.levels[&ExpertGateUp], "q4_k");
+        assert!(recipe.predicted_bytes < recipe.base_bytes);
     }
 
     #[test]

@@ -520,6 +520,106 @@ pub fn recommend(report: &QualityReport) -> Value {
     })
 }
 
+/// Strict balanced recommendation across conventional and hybrid formats.
+/// Reuse the existing task and hardware gates. Supplied comparison scopes
+/// must identify the same model reference, suite, hardware and run settings.
+/// This ranks receipts only; it cannot attest their provenance or publish a model.
+pub fn recommend_balanced_hybrid(
+    report: &QualityReport,
+    baseline_bytes: u64,
+    min_saving_pct: f64,
+    min_speed_ratio: f64,
+) -> io::Result<Value> {
+    if baseline_bytes == 0
+        || !min_saving_pct.is_finite()
+        || !(0.0..=95.0).contains(&min_saving_pct)
+        || !min_speed_ratio.is_finite()
+        || !(0.50..=1.0).contains(&min_speed_ratio)
+        || report.requirements.is_empty()
+    {
+        return Err(bad("invalid balanced hybrid limits"));
+    }
+    let limits = report
+        .hardware_requirements
+        .as_ref()
+        .ok_or_else(|| bad("balanced hybrid requires explicit hardware limits"))?;
+    if limits.backend.is_none()
+        || limits.max_peak_ram_bytes.is_none()
+        || limits.max_peak_vram_bytes.is_none()
+        || limits.min_decode_tps.is_none()
+        || limits.min_prefill_tps.is_none()
+    {
+        return Err(bad(
+            "balanced hybrid requires backend, peak RAM/VRAM and both speed floors",
+        ));
+    }
+    let mut labels = std::collections::BTreeSet::new();
+    if report
+        .candidates
+        .iter()
+        .any(|c| !labels.insert(c.label.as_str()))
+    {
+        return Err(bad("duplicate candidate label"));
+    }
+    let rec = recommend(report);
+    let mut eligible = Vec::new();
+    let mut scope = None;
+    for c in &report.candidates {
+        let accepted = rec["candidates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|row| row["label"].as_str() == Some(c.label.as_str()) && row["eligible"] == true);
+        if !accepted {
+            continue;
+        }
+        let measured_scope = c.runtime_measurements["comparison_scope"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && s.len() <= 256)
+            .ok_or_else(|| bad("eligible candidate lacks comparison scope"))?;
+        if scope.is_some_and(|s| s != measured_scope) {
+            return Err(bad("candidate runtime comparison scopes differ"));
+        }
+        scope = Some(measured_scope);
+        let decode = parse_score(&c.runtime_measurements, "decode_tps")?;
+        let prefill = parse_score(&c.runtime_measurements, "prefill_tps")?;
+        if decode <= 0.0 || prefill <= 0.0 {
+            return Err(bad("nonpositive measured speed"));
+        }
+        eligible.push((c, decode, prefill));
+    }
+    let best_decode = eligible.iter().map(|r| r.1).fold(0.0f64, f64::max);
+    let best_prefill = eligible.iter().map(|r| r.2).fold(0.0f64, f64::max);
+    let mut passing = eligible
+        .into_iter()
+        .filter(|(c, decode, prefill)| {
+            c.bytes < baseline_bytes
+                && (baseline_bytes - c.bytes) as f64 / baseline_bytes as f64 * 100.0
+                    >= min_saving_pct
+                && *decode >= best_decode * min_speed_ratio
+                && *prefill >= best_prefill * min_speed_ratio
+        })
+        .collect::<Vec<_>>();
+    passing.sort_by(|a, b| {
+        a.0.bytes
+            .cmp(&b.0.bytes)
+            .then_with(|| a.0.label.cmp(&b.0.label))
+    });
+    Ok(json!({
+        "schema":"ojon.balanced_hybrid_recommendation.v1",
+        "comparison_scope":scope,
+        "baseline_bytes":baseline_bytes,
+        "min_saving_percent":min_saving_pct,
+        "min_speed_ratio":min_speed_ratio,
+        "fastest_eligible_decode_tps":best_decode,
+        "fastest_eligible_prefill_tps":best_prefill,
+        "recommendation":passing.first().map(|r| json!({"label":r.0.label,"bytes":r.0.bytes,"decode_tps":r.1,"prefill_tps":r.2})),
+        "quality_and_hardware_checks":rec,
+        "status":if passing.is_empty() {"NO_BALANCED_CANDIDATE"} else {"SUPPLIED_EVIDENCE_MATCHES_POLICY"},
+        "note":"No model executed or published. Verify provenance, codec/runtime support and comparable measurements independently."
+    }))
+}
+
 /// Evaluate whether any quality- and hardware-verified candidate also achieves
 /// the required minimum byte-size reduction against `baseline_bytes`.
 pub fn evaluate_optimization_readiness(
@@ -629,6 +729,47 @@ mod tests {
         r.candidates[3].evaluation_verified = false;
         assert_eq!(recommend(&r)["recommendation"], "Q4");
         assert_eq!(recommend(&r)["hardware_constraints_applied"], false);
+    }
+
+    #[test]
+    fn hybrid_balance_rejects_small_slow_and_unqualified_formats() {
+        let mut r = report(vec![
+            candidate("tiny-trellis", 50, 0.9),
+            candidate("balanced-hybrid", 75, 0.9),
+            candidate("fast-conventional", 90, 0.9),
+            candidate("unsupported", 30, 0.9),
+        ]);
+        r.hardware_requirements = Some(HardwareRequirements {
+            backend: Some("vulkan".into()),
+            max_peak_ram_bytes: Some(100),
+            max_peak_vram_bytes: Some(100),
+            min_decode_tps: Some(10.0),
+            min_prefill_tps: Some(100.0),
+        });
+        for (c, (d, p)) in r.candidates.iter_mut().zip([
+            (50.0, 100.0),
+            (90.0, 900.0),
+            (100.0, 1000.0),
+            (120.0, 1200.0),
+        ]) {
+            c.runtime_measurements = json!({"measured":true,"backend":"vulkan",
+                "peak_ram_bytes":90,"peak_vram_bytes":90,"decode_tps":d,
+                "prefill_tps":p,"comparison_scope":"same-reference-device-workload"});
+        }
+        r.candidates[3].runtime_load_verified = false;
+        let result = recommend_balanced_hybrid(&r, 100, 5.0, 0.85).unwrap();
+        assert_eq!(result["recommendation"]["label"], "balanced-hybrid");
+        assert_eq!(
+            recommend_balanced_hybrid(&r, 100, 5.0, 0.95).unwrap()["recommendation"]["label"],
+            "fast-conventional"
+        );
+        r.candidates[1].runtime_measurements["comparison_scope"] = json!("different");
+        assert!(recommend_balanced_hybrid(&r, 100, 5.0, 0.85).is_err());
+        r.candidates[1].runtime_measurements["comparison_scope"] =
+            json!("same-reference-device-workload");
+        assert!(
+            recommend_balanced_hybrid(&r, 100, 60.0, 0.85).unwrap()["recommendation"].is_null()
+        );
     }
 
     #[test]

@@ -287,7 +287,7 @@ mod tests {
         let formats = parse_precisions("Q5_K_M,Q4_K_M,IQ4_XS,IQ3_M").unwrap();
         assert_eq!(formats.len(), 4);
         assert!(parse_precisions("Q4_K_M,Q4_K_M").is_err());
-        assert!(parse_precisions("Q8_0").is_err());
+        assert_eq!(parse_precisions("Q8_0").unwrap()[0].as_str(), "Q8_0");
         assert!(parse_precisions("Q5_K_M,").is_err());
     }
 }

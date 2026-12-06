@@ -1,6 +1,9 @@
 //! Common CLI helpers and usage text.
 
-use ojon_backend::{prepare_gguf, BackendId, GgufSummary, Precision, QuantizePlan};
+use ojon_backend::{
+    prepare_gguf, prepare_recompress_gguf, BackendId, GgufSummary, Precision, QuantizePlan,
+    RecompressScope,
+};
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -38,6 +41,7 @@ Commands:
   ojon mtp-verify-preserved <source> <optimised> [--json]   FAIL if quantisation dropped MTP heads
   ojon draft-compat <target.gguf> <draft.gguf> [--json]   Speculative draft tokenizer identity
   ojon recommend <quality-evidence.json> [--json]  Smallest verified model within tolerance
+  ojon hybrid-select <quality-evidence.json> --baseline-bytes N [--min-saving-percent 5] [--speed-ratio 0.85]  Balanced selection requiring comparable prefill, decode, quality and memory evidence
   ojon ara-fit <module-io-calibration.json> <new-lowrank-edit-recipe.json> --confirm [--json]
   ojon method-select <measured-quality-scores.json> [--json]
   ojon adapter-smoke-plan <bundle-folder> <new-receipt.json> [--tool llama-cli] [--gpu-layers 0] [--device CUDA0|Vulkan0] [--image image.jpg] [--tokens 64] [--prompt text] [--json]
@@ -166,6 +170,7 @@ Quantization options:
   --tool <path>          Installed llama-quantize executable (default: llama-quantize in PATH)
   --precision <type>     Q5_K_M (default), Q4_K_M, Q3_K_M, Q6_K,
                          IQ4_XS, IQ3_M, IQ3_S, IQ3_XS, IQ2_M, IQ2_S, IQ2_XS, IQ2_XXS
+  --recompress <scope>  Explicit lossy GGUF recompression: experts, ple, experts+ple, ple-q5_0, experts+ple-q5_0; targets Q4_K_M, Q5_K_M, Q6_K; Qwen4 Q5_0 PLE scope is independent of expert precision; unselected tensors stay identical
   --threads <N>          CPU thread count (default: system logical parallelism)
   --imatrix <file>       Optional llama-imatrix calibration output (GGUF plan/quantize)
 
@@ -253,6 +258,13 @@ pub fn show_plan(plan: &QuantizePlan) {
     );
     println!("output: {}", plan.output.display());
     println!("precision: {}", plan.precision);
+    if let Some((scope, changed, saved)) = plan.recompression_summary() {
+        println!("mode: SELECTIVE_LOSSY_RECOMPRESSION");
+        println!(
+            "scope: {scope:?}; selected_tensors: {changed}; planned_payload_savings_bytes: {saved}"
+        );
+        println!("quality_reference: source GGUF, not original full precision");
+    }
     if let Some(ot) = &plan.output_tensor_type {
         println!("output_tensor_type: {ot}");
     }
@@ -286,6 +298,7 @@ pub fn parse_plan(mut args: impl Iterator<Item = OsString>) -> io::Result<Quanti
     let mut output_type: Option<String> = None;
     let mut embed_type: Option<String> = None;
     let mut max_buffer: Option<u32> = None;
+    let mut recompress: Option<RecompressScope> = None;
     let mut tool = ojon_backend::discovered_path(BackendId::LlamaQuantize)
         .unwrap_or_else(|| PathBuf::from("llama-quantize"));
     let mut threads = std::thread::available_parallelism()
@@ -308,6 +321,17 @@ pub fn parse_plan(mut args: impl Iterator<Item = OsString>) -> io::Result<Quanti
                     &mut args,
                     "importance matrix file",
                 )?))
+            }
+            Some("--recompress") => {
+                let value = next_argument(&mut args, "recompression scope")?;
+                recompress = Some(
+                    RecompressScope::from_str(
+                        value
+                            .to_str()
+                            .ok_or_else(|| invalid("invalid recompression scope"))?,
+                    )
+                    .map_err(invalid)?,
+                );
             }
             Some("--tensor-type-file") => {
                 tensor_types = Some(PathBuf::from(next_argument(&mut args, "tensor type file")?))
@@ -354,7 +378,10 @@ pub fn parse_plan(mut args: impl Iterator<Item = OsString>) -> io::Result<Quanti
             }
         }
     }
-    let mut plan = prepare_gguf(&source, &output, &tool, precision, threads)?;
+    let mut plan = match recompress {
+        Some(scope) => prepare_recompress_gguf(&source, &output, &tool, precision, threads, scope)?,
+        None => prepare_gguf(&source, &output, &tool, precision, threads)?,
+    };
     if let Some(path) = &matrix {
         plan = plan.with_imatrix(path)?;
     }
