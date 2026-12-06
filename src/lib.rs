@@ -145,7 +145,8 @@ pub use jobs::{
     record_job_start, request_job_cancel, save_job_history, update_job_stage, JobHistoryEntry,
 };
 pub use llama::{
-    prepare_gguf, quantize_gguf, quantize_gguf_with_log, Precision, QuantizePlan, QuantizeResult,
+    prepare_gguf, prepare_recompress_gguf, quantize_gguf, quantize_gguf_with_log, Precision,
+    QuantizePlan, QuantizeResult, RecompressScope,
 };
 pub use method_select::{choose_edit_method, choose_edit_method_file, MethodChoice};
 pub use model_build::{

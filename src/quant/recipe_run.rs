@@ -50,9 +50,10 @@ pub fn main_precision_for(base: &str) -> io::Result<Precision> {
         "q4_k" => "Q4_K_M",
         "q5_k" => "Q5_K_M",
         "q6_k" => "Q6_K",
+        "q8_0" => "Q8_0",
         other => {
             return Err(invalid(format!(
-                "base must be one of q4_k, q5_k, q6_k (got '{other}'); lower bases leave no room to measure"
+                "base must be one of q4_k, q5_k, q6_k, q8_0 (got '{other}'); lower bases leave no room to measure"
             )))
         }
     };
@@ -744,7 +745,8 @@ where
     let mut predicted_bytes = base_file_bytes;
     let mut predicted_kld = base_kld.mean;
     while predicted_bytes > target_bytes {
-        let mut best: Option<(f64, (TensorClass, u32), &'static str, u64, f64)> = None;
+        type GroupStep = (f64, (TensorClass, u32), &'static str, u64, f64);
+        let mut best: Option<GroupStep> = None;
         for u in &units {
             let cur = current[u];
             let ladder = class_levels.get(&u.0).cloned().unwrap_or_default();
@@ -816,6 +818,9 @@ fn append_progress(dir: &Path, entry: &Value) -> io::Result<()> {
 pub fn base_advisory(base_level: &str, base_mean_kld: f64, budget_kld: f64) -> Option<String> {
     if base_mean_kld > 0.05 || (budget_kld > 0.0 && base_mean_kld > 5.0 * budget_kld) {
         let higher = match base_level { "q4_k" => "q5_k", "q5_k" => "q6_k", _ => "q8_0" };
+        if base_level == "q8_0" {
+            return Some(format!("the all-q8_0 base already measures mean KLD {base_mean_kld:.4}; compare against full precision on a larger held-out corpus before trusting this recipe"));
+        }
         Some(format!(
             "the all-{base_level} base already measures mean KLD {base_mean_kld:.4}, {:.0}x the budget of {budget_kld};              the recipe is judged relative to that base, so consider --base {higher}, a larger/held-out corpus, or more --chunks before trusting the result",
             if budget_kld > 0.0 { base_mean_kld / budget_kld } else { f64::INFINITY }))
@@ -1408,7 +1413,7 @@ mod tests {
         assert_eq!(main_precision_for("q4_k").unwrap().as_str(), "Q4_K_M");
         assert_eq!(main_precision_for("q6_k").unwrap().as_str(), "Q6_K");
         assert!(main_precision_for("q3_k").is_err());
-        assert!(main_precision_for("q8_0").is_err());
+        assert_eq!(main_precision_for("q8_0").unwrap().as_str(), "Q8_0");
     }
 
     #[test]
