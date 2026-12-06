@@ -19,12 +19,12 @@ pub struct Packed {
 }
 
 pub fn check_shape(n: usize, k: usize, bits: Bits) -> Result<(), String> {
-    if n == 0 || k == 0 || k % GROUP != 0 || k % CONVROT != 0 {
+    if n == 0 || k == 0 || !k.is_multiple_of(GROUP) || !k.is_multiple_of(CONVROT) {
         return Err(format!(
             "K={k} must be divisible by {GROUP} and the ConvRot group {CONVROT}"
         ));
     }
-    if bits == Bits::Six && k % 32 != 0 {
+    if bits == Bits::Six && !k.is_multiple_of(32) {
         return Err(format!("6-bit storage needs K divisible by 32, got {k}"));
     }
     Ok(())
@@ -182,7 +182,6 @@ pub(super) fn quantize_rows_into(
             .zip(s_rel.chunks_mut(per * groups))
             .zip(s_channel.chunks_mut(per));
         for (t, ((q, s), c)) in parts.enumerate() {
-            let table = table;
             scope.spawn(move || {
                 let mut row = vec![0f32; k];
                 let mut scratch = vec![0f32; CONVROT];

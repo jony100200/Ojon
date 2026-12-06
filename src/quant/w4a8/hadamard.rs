@@ -8,7 +8,7 @@ const H4: [[f32; 4]; 4] = [[1., 1., 1., -1.], [1., 1., -1., 1.], [1., -1., 1., 1
 /// Size must be a power of 4 (comfy-kitchen's default ConvRot group is 256).
 pub fn check_size(size: usize) -> Result<(), String> {
     let mut s = size;
-    while s > 1 && s % 4 == 0 {
+    while s > 1 && s.is_multiple_of(4) {
         s /= 4;
     }
     if size < 4 || s != 1 {

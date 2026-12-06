@@ -29,7 +29,7 @@ struct Counts {
     correct: usize,
     seen: usize,
 }
-fn rows<'a>(v: &'a Value) -> io::Result<&'a [Value]> {
+fn rows(v: &Value) -> io::Result<&[Value]> {
     v.get("results")
         .and_then(Value::as_array)
         .map(Vec::as_slice)

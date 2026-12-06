@@ -33,7 +33,7 @@ fn catalog(tensors: &[GgufTensor]) -> Vec<u8> {
 fn bytes(t: &GgufTensor) -> io::Result<u64> {
     let (block, width) =
         ggml_type_block_info(t.storage_type).ok_or_else(|| invalid("unsupported tensor type"))?;
-    if t.shape[0] % block != 0 || t.elements % block != 0 {
+    if !t.shape[0].is_multiple_of(block) || !t.elements.is_multiple_of(block) {
         return Err(invalid("unaligned tensor block"));
     }
     (t.elements / block)
@@ -139,11 +139,9 @@ pub fn assemble_ple_gguf(
         if let Some(start) = header.len().checked_sub(pad + old_catalog.len()) {
             if header[start..start + old_catalog.len()] == old_catalog
                 && header[start + old_catalog.len()..].iter().all(|&x| x == 0)
-            {
-                if found.replace(start).is_some() {
+                && found.replace(start).is_some() {
                     return Err(invalid("ambiguous tensor catalog"));
                 }
-            }
         }
     }
     let start = found.ok_or_else(|| invalid("source tensor catalog mismatch"))?;

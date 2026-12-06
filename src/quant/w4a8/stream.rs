@@ -310,8 +310,8 @@ fn write_rows<W: Write + Seek>(
                 &mut codes,
             );
             for (g, (group_codes, group_output)) in codes
-                .chunks_exact(GROUP)
-                .zip(restored.chunks_exact_mut(GROUP))
+                .as_chunks::<GROUP>().0.iter()
+                .zip(restored.as_chunks_mut::<GROUP>().0.iter_mut())
                 .enumerate()
             {
                 let scale = numeric::e4m3_to_f32(s_rel[r * groups + g]);
@@ -378,7 +378,7 @@ fn write_rows<W: Write + Seek>(
         out.write_all(qdata)?;
         out.seek(SeekFrom::Start(c_start + start as u64 * 4))?;
         let bytes = &mut channel_bytes[..count * 4];
-        for (dst, v) in bytes.chunks_exact_mut(4).zip(s_channel.iter()) {
+        for (dst, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(s_channel.iter()) {
             dst.copy_from_slice(&v.to_le_bytes());
         }
         out.write_all(bytes)?;

@@ -5,11 +5,11 @@ use super::quantize::Bits;
 
 pub fn pack_row(codes: &[u8], bits: Bits, out: &mut [u8]) {
     let k = codes.len();
-    for (j, pair) in codes.chunks_exact(2).enumerate() {
+    for (j, pair) in codes.as_chunks::<2>().0.iter().enumerate() {
         out[j] = (pair[0] & 0xF) | ((pair[1] & 0xF) << 4);
     }
     if bits == Bits::Six {
-        for (b, quad) in codes.chunks_exact(4).enumerate() {
+        for (b, quad) in codes.as_chunks::<4>().0.iter().enumerate() {
             out[k / 2 + b] = quad
                 .iter()
                 .enumerate()
