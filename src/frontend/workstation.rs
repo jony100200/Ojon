@@ -441,6 +441,7 @@ struct Workstation {
     compare_prompt: String,
     compare: Option<screens::CompareResult>,
     models: Vec<screens::ModelRow>,
+    recipe_board: ojon_backend::quant::recipe_board::Board,
     model_paths: Vec<PathBuf>,
     discovery: Discovery,
     event_backlog: bool,
@@ -661,6 +662,7 @@ impl Workstation {
             compare_prompt: String::new(),
             compare: None,
             models: Vec::new(),
+            recipe_board: Default::default(),
             model_paths: Vec::new(),
             discovery: Discovery::default(),
             event_backlog: false,
@@ -873,7 +875,25 @@ impl Workstation {
         if screen == look::Screen::Models {
             self.refresh_models();
         }
+        if screen == look::Screen::Recipes {
+            self.reload_recipes();
+        }
         self.needs_redraw = true;
+    }
+
+    /// Read the measured-results ledger and the stored family recipes (small files, UI thread).
+    fn reload_recipes(&mut self) {
+        let library = ojon_backend::quant::recipe_library::library_dir().ok();
+        let results = self.local_settings.results_directory.as_deref().map(Path::new);
+        self.recipe_board = ojon_backend::quant::recipe_board::load(results, library.as_deref());
+        self.needs_redraw = true;
+    }
+    fn choose_results_folder(&mut self) {
+        if let Some(dir) = pick_folder("Folder with your measured results (OJON_PRODUCTION_RESULTS.csv)") {
+            self.local_settings.results_directory = Some(dir.to_string_lossy().into_owned());
+            self.persist_local_settings(false);
+            self.reload_recipes();
+        }
     }
 
     /// Snapshot model locations on the UI thread, then scan on one worker.
@@ -2707,6 +2727,8 @@ impl Workstation {
         let mut load_source: Option<PathBuf> = None;
         let mut content_height = 0.0f32;
         let mut refresh_models = false;
+        let mut reload_recipes = false;
+        let mut choose_results = false;
         let mut compare_preset: Option<&'static str> = None;
         let mut compare_run: Option<PathBuf> = None;
         let compare_prompt = &self.compare_prompt;
@@ -3172,6 +3194,13 @@ impl Workstation {
             if let Some(path) = a.folder.and_then(|i| self.model_paths.get(i)) {
                 open_folder_target = path.parent().map(Path::to_path_buf);
             }
+        } else if screen == look::Screen::Recipes {
+            let mut p = look::Paint::new(&mut cmds, &screen_pointer);
+            let folder = self.local_settings.results_directory.clone().unwrap_or_default();
+            let a = screens::recipes(&mut p, area, scroll, &self.recipe_board, &folder);
+            content_height = a.height;
+            reload_recipes |= a.reload;
+            choose_results |= a.choose_folder;
         } else if screen == look::Screen::Queue {
             let rows = &self.history_rows;
             let mut p = look::Paint::new(&mut cmds, &screen_pointer);
@@ -4394,6 +4423,12 @@ impl Workstation {
             self.refresh_models();
             self.needs_redraw = true;
         }
+        if reload_recipes {
+            self.reload_recipes();
+        }
+        if choose_results {
+            self.choose_results_folder();
+        }
         if toggle_theme {
             look::set_light(!look::is_light());
             save_light_theme(look::is_light());
@@ -5063,6 +5098,21 @@ mod tests {
             println!("QUEUE_RENDER_BENCH rows={n} median_ms={:.4} commands={commands}",timings[6]);
             assert!(commands<1000);
         }
+    }
+
+    /// Renders the Recipes board from a real ledger: `OJON_RESULTS_DIR=<folder> OJON_FRAME_DIR=<out> cargo test --features gui -- --ignored recipes_board_frame`.
+    #[test]
+    #[ignore]
+    fn recipes_board_frame() {
+        let (Some(results), Some(out)) = (std::env::var_os("OJON_RESULTS_DIR"), std::env::var_os("OJON_FRAME_DIR")) else { return };
+        let mut ws = Workstation::new();
+        ws.local_settings.results_directory = Some(PathBuf::from(results).to_string_lossy().into_owned());
+        ws.go_to(look::Screen::Recipes);
+        assert!(ws.recipe_board.ledger_problem.is_none(), "{:?}", ws.recipe_board.ledger_problem);
+        assert!(!ws.recipe_board.groups.is_empty());
+        save_frame(&mut ws, Path::new(&out), "recipes");
+        ws.scroll = 1400.0;
+        save_frame(&mut ws, Path::new(&out), "recipes_scrolled");
     }
 
     #[test]

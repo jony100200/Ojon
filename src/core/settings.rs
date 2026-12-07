@@ -67,6 +67,8 @@ pub struct LocalSettings {
     pub last_model: Option<String>,
     pub model_directory: Option<String>,
     pub output_directory: Option<String>,
+    /// Folder holding measured results (e.g. OJON_PRODUCTION_RESULTS.csv) for the Recipes board.
+    pub results_directory: Option<String>,
     pub optimization_goal: String,
     pub min_saving_percent: f64,
     pub max_loss_points: f64,
@@ -89,6 +91,7 @@ impl Default for LocalSettings {
             last_model: None,
             model_directory: None,
             output_directory: None,
+            results_directory: None,
             optimization_goal: "balanced".into(),
             min_saving_percent: 5.0,
             max_loss_points: 0.0,
@@ -112,6 +115,7 @@ impl LocalSettings {
         json!({"schema_version":1,"backend_paths":self.backend_paths,
             "last_model":self.last_model,"model_directory":self.model_directory,
             "output_directory":self.output_directory,
+            "results_directory":self.results_directory,
             "optimization":{"goal":self.optimization_goal,
                 "min_saving_percent":self.min_saving_percent,
                 "max_loss_points":self.max_loss_points,
@@ -135,6 +139,7 @@ impl LocalSettings {
                 "last_model",
                 "model_directory",
                 "output_directory",
+                "results_directory",
                 "optimization",
                 "hardware",
             ]
@@ -169,6 +174,7 @@ impl LocalSettings {
         result.last_model = optional_path(value, "last_model")?;
         result.model_directory = optional_path(value, "model_directory")?;
         result.output_directory = optional_path(value, "output_directory")?;
+        result.results_directory = optional_path(value, "results_directory")?;
         let opt = value.get("optimization").unwrap_or(&Value::Null);
         if !opt.is_null() && !opt.is_object() {
             return Err(invalid("optimization must be an object"));
@@ -291,6 +297,7 @@ impl LocalSettings {
             &self.last_model,
             &self.model_directory,
             &self.output_directory,
+            &self.results_directory,
             &self.runtime_device,
         ] {
             if value.as_deref().is_some_and(|s| !valid_text(s)) {
@@ -316,6 +323,7 @@ impl LocalSettings {
             "last_model" => self.last_model = Some(value.into()),
             "model_directory" => self.model_directory = Some(value.into()),
             "output_directory" => self.output_directory = Some(value.into()),
+            "results_directory" => self.results_directory = Some(value.into()),
             "optimization.goal" => self.optimization_goal = value.into(),
             "optimization.min_saving_percent" => {
                 self.min_saving_percent = value
@@ -376,6 +384,7 @@ impl LocalSettings {
             "last_model" => self.last_model = None,
             "model_directory" => self.model_directory = None,
             "output_directory" => self.output_directory = None,
+            "results_directory" => self.results_directory = None,
             "hardware.runtime_device" => self.runtime_device = None,
             "hardware.gpu_layers" => self.gpu_layers = 0,
             "hardware.preferred_device" => self.preferred_device = "auto".into(),

@@ -1039,6 +1039,102 @@ pub fn models(p: &mut Paint, area: Rect, scroll: f32, rows: &[ModelRow], scannin
     p.end();
     a
 }
+// ---------------------------------------------------------------- Recipes
+
+#[derive(Default)]
+pub struct RecipesActions {
+    pub choose_folder: bool,
+    pub reload: bool,
+    pub height: f32,
+}
+
+fn verdict_color(keeper: &str) -> Color {
+    match ojon_backend::quant::recipe_board::verdict_rank(keeper) {
+        Some(5..) => good(),
+        Some(3..=4) => accent(),
+        Some(_) => warn(),
+        None if keeper.trim().eq_ignore_ascii_case("KEEP_REFERENCE") => muted(),
+        None => bad(),
+    }
+}
+
+/// What worked best for each model, from the measured-results ledger, plus the stored
+/// family recipes that Quantize applies automatically.
+pub fn recipes(p: &mut Paint, area: Rect, scroll: f32, board: &ojon_backend::quant::recipe_board::Board, folder: &str) -> RecipesActions {
+    let mut a = RecipesActions::default();
+    p.begin(area);
+    let (left, width) = column(area, 960.0);
+    let mut y = area.min.y + 44.0 - scroll;
+    let choose = Rect::from_min_size(Vec2::new(left + width - 150.0, y + 2.0), Vec2::new(150.0, 36.0));
+    let reload = Rect::from_min_size(Vec2::new(choose.min.x - 10.0 - 96.0, choose.min.y), Vec2::new(96.0, 36.0));
+    a.choose_folder = p.button(choose, "Results folder", Button::Secondary);
+    a.reload = p.button(reload, "Reload", Button::Secondary);
+    y = page_title(p, left, y, "Recipes", "What worked best for each model, from your measured results. Only a kept recipe can be best; a smaller file breaks a tie.", width);
+    if !folder.is_empty() {
+        p.fitted(&format!("Results: {folder}"), Vec2::new(left, y - 6.0), 12.0, false, width, muted());
+        y += 16.0;
+    }
+    if let Some(problem) = &board.ledger_problem {
+        let rect = Rect::from_min_size(Vec2::new(left, y), Vec2::new(width, 64.0));
+        p.card(rect);
+        p.centred_y(&fit(problem, 14.0, false, width - 44.0), rect.min.x + 22.0, rect, 14.0, false, warn());
+        y = rect.max.y + 20.0;
+    }
+    const ROW: f32 = 50.0;
+    for group in &board.groups {
+        let rect = Rect::from_min_size(Vec2::new(left, y), Vec2::new(width, 58.0 + ROW * group.rows.len() as f32));
+        y = rect.max.y + 12.0;
+        if rect.max.y < area.min.y || rect.min.y > area.max.y {
+            continue;
+        }
+        p.card(rect);
+        let x = rect.min.x + 22.0;
+        let name_w = p.fitted(&group.model, Vec2::new(x, rect.min.y + 16.0), 15.0, true, width * 0.6, look::text());
+        let best_word = match group.best.and_then(|i| group.rows.get(i)) {
+            Some(r) => format!("Best: {}", r.quant),
+            None => "No kept recipe yet".to_string(),
+        };
+        p.pill(&fit(&best_word, 12.0, false, width * 0.35), Vec2::new(x + name_w + 12.0, rect.min.y + 14.0), if group.best.is_some() { good() } else { muted() });
+        let (c_size, c_speed, c_verdict) = (x + width * 0.42, x + width * 0.54, rect.max.x - 22.0);
+        for (i, row) in group.rows.iter().enumerate() {
+            let ry = rect.min.y + 50.0 + ROW * i as f32;
+            let line_rect = Rect::from_min_size(Vec2::new(rect.min.x + 10.0, ry), Vec2::new(width - 20.0, ROW - 6.0));
+            let best = group.best == Some(i);
+            if best {
+                p.fill(line_rect, raised(), 8.0, Some(good()));
+            }
+            p.fitted(&row.quant, Vec2::new(x, ry + 6.0), 14.0, best, width * 0.40, if row.reference { muted() } else { look::text() });
+            let detail = if row.quality.is_empty() { row.producer.clone() } else { row.quality.clone() };
+            p.fitted(&detail, Vec2::new(x, ry + 26.0), 12.0, false, width * 0.80, muted());
+            let size = row.size_gb.map_or("—".to_string(), |g| format!("{g:.2} GB"));
+            p.fitted(&size, Vec2::new(c_size, ry + 6.0), 13.0, false, width * 0.11, look::text());
+            p.fitted(if row.speed.is_empty() { "—" } else { &row.speed }, Vec2::new(c_speed, ry + 6.0), 13.0, false, width * 0.22, muted());
+            let label = if best { "Best" } else { ojon_backend::quant::recipe_board::verdict_label(&row.keeper) };
+            let w = pill_width(label);
+            p.pill(label, Vec2::new(c_verdict - w, ry + 4.0), if best { good() } else { verdict_color(&row.keeper) });
+        }
+    }
+    let rect_h = 58.0 + 30.0 * board.stored.len().max(1) as f32;
+    let rect = Rect::from_min_size(Vec2::new(left, y + 8.0), Vec2::new(width, rect_h));
+    if rect.max.y >= area.min.y && rect.min.y <= area.max.y {
+        p.card(rect);
+        let x = rect.min.x + 22.0;
+        p.text("Stored recipes", Vec2::new(x, rect.min.y + 16.0), 15.0, true, look::text());
+        p.fitted("Quantize applies these automatically to the same model family.", Vec2::new(x + 140.0, rect.min.y + 18.0), 12.0, false, width - 180.0, muted());
+        if board.stored.is_empty() {
+            p.text("None yet. Auto-quantize stores one the first time it measures a model family.", Vec2::new(x, rect.min.y + 50.0), 13.0, false, muted());
+        }
+        for (i, s) in board.stored.iter().enumerate() {
+            let ry = rect.min.y + 50.0 + 30.0 * i as f32;
+            let on = if s.measured_on.is_empty() { String::new() } else { format!("  ·  measured on {}", s.measured_on) };
+            p.fitted(&format!("{}  /  {}{}", s.signature, s.preset, on), Vec2::new(x, ry), 13.0, false, width - 44.0, look::text());
+        }
+    }
+    y = rect.max.y + 20.0;
+    a.height = y + scroll - area.min.y + 40.0;
+    p.end();
+    a
+}
 // ---------------------------------------------------------------- Overlays
 
 fn overlay(p: &mut Paint, window: Rect, size: Vec2) -> Rect {

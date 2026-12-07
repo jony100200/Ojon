@@ -152,17 +152,19 @@ pub enum Screen {
     Uncensor,
     Queue,
     Models,
+    Recipes,
     Tools,
     Setup,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 7] = [
+    pub const ALL: [Screen; 8] = [
         Screen::Home,
         Screen::Quantize,
         Screen::Uncensor,
         Screen::Queue,
         Screen::Models,
+        Screen::Recipes,
         Screen::Tools,
         Screen::Setup,
     ];
@@ -174,6 +176,7 @@ impl Screen {
             Screen::Uncensor => "Uncensor",
             Screen::Queue => "Queue",
             Screen::Models => "Models",
+            Screen::Recipes => "Recipes",
             Screen::Tools => "Tools",
             Screen::Setup => "Backends & Setup",
         }

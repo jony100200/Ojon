@@ -19,6 +19,7 @@ pub mod gguf_norms;
 pub mod gguf_rewrite;
 pub mod gguf_splice;
 pub mod recipe;
+pub mod recipe_board;
 pub mod recipe_library;
 pub mod recipe_run;
 pub mod sweep;
