@@ -884,14 +884,16 @@ impl Workstation {
     /// Read the measured-results ledger and the stored family recipes (small files, UI thread).
     fn reload_recipes(&mut self) {
         let library = ojon_backend::quant::recipe_library::library_dir().ok();
-        let results = self.local_settings.results_directory.as_deref().map(Path::new);
+        let saved = ojon_backend::quant::recipe_board::saved_results_folder();
+        let results = saved.as_deref().map(Path::new);
         self.recipe_board = ojon_backend::quant::recipe_board::load(results, library.as_deref());
         self.needs_redraw = true;
     }
     fn choose_results_folder(&mut self) {
         if let Some(dir) = pick_folder("Folder with your measured results (OJON_PRODUCTION_RESULTS.csv)") {
-            self.local_settings.results_directory = Some(dir.to_string_lossy().into_owned());
-            self.persist_local_settings(false);
+            if let Err(e) = ojon_backend::quant::recipe_board::save_results_folder(&dir.to_string_lossy()) {
+                self.status = format!("Cannot save the results folder: {e}");
+            }
             self.reload_recipes();
         }
     }
@@ -3196,7 +3198,7 @@ impl Workstation {
             }
         } else if screen == look::Screen::Recipes {
             let mut p = look::Paint::new(&mut cmds, &screen_pointer);
-            let folder = self.local_settings.results_directory.clone().unwrap_or_default();
+            let folder = ojon_backend::quant::recipe_board::saved_results_folder().unwrap_or_default();
             let a = screens::recipes(&mut p, area, scroll, &self.recipe_board, &folder);
             content_height = a.height;
             reload_recipes |= a.reload;
@@ -5106,8 +5108,9 @@ mod tests {
     fn recipes_board_frame() {
         let (Some(results), Some(out)) = (std::env::var_os("OJON_RESULTS_DIR"), std::env::var_os("OJON_FRAME_DIR")) else { return };
         let mut ws = Workstation::new();
-        ws.local_settings.results_directory = Some(PathBuf::from(results).to_string_lossy().into_owned());
-        ws.go_to(look::Screen::Recipes);
+        let library = ojon_backend::quant::recipe_library::library_dir().ok();
+        ws.recipe_board = ojon_backend::quant::recipe_board::load(Some(Path::new(&results)), library.as_deref());
+        ws.screen = look::Screen::Recipes;
         assert!(ws.recipe_board.ledger_problem.is_none(), "{:?}", ws.recipe_board.ledger_problem);
         assert!(!ws.recipe_board.groups.is_empty());
         save_frame(&mut ws, Path::new(&out), "recipes");

@@ -256,6 +256,31 @@ pub fn stored_recipes(library: &Path) -> Vec<StoredRecipe> {
     out
 }
 
+/// The Recipes board keeps its folder choice in its own file next to Ojon's settings,
+/// never in `settings.json`, so older Ojon builds keep reading their settings unchanged.
+pub fn folder_file() -> io::Result<std::path::PathBuf> {
+    let library = crate::quant::recipe_library::library_dir()?;
+    let base = library.parent().map(Path::to_path_buf).unwrap_or(library);
+    Ok(base.join("recipes-board.json"))
+}
+
+/// The saved results folder, if one was chosen.
+pub fn saved_results_folder() -> Option<String> {
+    let bytes = std::fs::read(folder_file().ok()?).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    v.get("results_directory")?.as_str().map(str::to_owned).filter(|s| !s.is_empty())
+}
+
+/// Remember the results folder for the Recipes board.
+pub fn save_results_folder(folder: &str) -> io::Result<()> {
+    let path = folder_file()?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let body = serde_json::json!({ "schema": "ojon.recipes_board.v1", "results_directory": folder });
+    std::fs::write(path, serde_json::to_vec_pretty(&body)?)
+}
+
 /// Load the whole board. A missing or unreadable ledger is reported, not fatal.
 pub fn load(results_dir: Option<&Path>, library: Option<&Path>) -> Board {
     let mut board = Board {
