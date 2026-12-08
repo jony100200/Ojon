@@ -47,6 +47,7 @@ use ui_widgets::{
 };
 
 use super::look;
+use super::methods;
 use super::screens;
 use super::{job_events::{EventSender,DRAIN_BUDGET},model_library::{Discovery,ScanInput}};
 
@@ -105,6 +106,27 @@ fn pick_model_file() -> Option<PathBuf> {
 
 #[cfg(not(windows))]
 fn pick_model_file() -> Option<PathBuf> {
+    None
+}
+
+/// Pick any input file with a title and a Windows dialog filter.
+#[cfg(windows)]
+fn pick_any_file(title: &str, filter: &str) -> Option<PathBuf> {
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.OpenFileDialog; $f.Title = '{}'; $f.Filter = '{}'; if ($f.ShowDialog() -eq 'OK') {{ [Console]::Out.WriteLine($f.FileName) }}",
+        title.replace('\'', "''"),
+        filter.replace('\'', "''")
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Sta", "-Command", &script])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then(|| PathBuf::from(text))
+}
+
+#[cfg(not(windows))]
+fn pick_any_file(_title: &str, _filter: &str) -> Option<PathBuf> {
     None
 }
 
@@ -269,6 +291,8 @@ enum Focus {
     UncRefusalSuite,
     UncTaskSuite,
     ComparePrompt,
+    /// A typed setting of an extra Quantize method (index into its texts).
+    Method(usize),
 }
 
 #[derive(Clone, PartialEq)]
@@ -351,6 +375,8 @@ enum WorkerEvent {
     StandaloneProbed(Result<ModelProbe, String>),
     NativePlan(NativeQuantConfig, Result<serde_json::Value,String>),
     NativeRun(Result<serde_json::Value,String>),
+    MethodPlan(methods::MethodRequest, Result<serde_json::Value, String>),
+    MethodRun(Result<serde_json::Value, String>),
     Planned(Result<String, String>),
     OptimizerPlan(OptimizeWorkflowRequest, Result<serde_json::Value, String>),
     OptimizerRun(Result<serde_json::Value, String>),
@@ -476,6 +502,8 @@ struct Workstation {
     native_running: bool,
     native_planned: Option<(NativeQuantConfig,serde_json::Value)>,
     native_result: Option<serde_json::Value>,
+    /// Extra Quantize methods; their choices stay in memory only.
+    methods: methods::Methods,
     unc_trace: String,
     unc_output: String,
     unc_strength: String,
@@ -697,6 +725,7 @@ impl Workstation {
             opt_planned: None,
             opt_result: None,
             native_profile:0,native_refine:true,native_running:false,native_planned:None,native_result:None,
+            methods: methods::Methods::default(),
             unc_trace:String::new(),
             unc_output:String::new(),
             unc_strength:"0.7".into(),
@@ -1053,6 +1082,8 @@ impl Workstation {
         self.opt_result = None;
         self.native_planned=None;
         self.native_result=None;
+        self.methods.planned = None;
+        self.methods.result = None;
         let parent_dir = path
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
@@ -1417,6 +1448,99 @@ impl Workstation {
             let _=tx.send(WorkerEvent::NativeRun(result));
         });
     }
+    fn method_context(&self) -> methods::Context<'_> {
+        let current = self.inspected_source.as_deref() == Some(self.source.as_str());
+        methods::Context {
+            source: &self.source,
+            folder: &self.opt_output,
+            quantizer: &self.quantizer,
+            runtime: &self.runtime,
+            model_bytes: self.model.as_ref().filter(|_| current).map(|m| m.file_bytes),
+        }
+    }
+    fn start_method_plan(&mut self) {
+        if self.busy {
+            return;
+        }
+        let request = match self.methods.request(&self.method_context()) {
+            Ok(r) => r,
+            Err(e) => {
+                self.status = e;
+                self.needs_redraw = true;
+                return;
+            }
+        };
+        clear_job_cancel();
+        self.methods.planned = None;
+        self.methods.result = None;
+        self.methods.running = true;
+        self.busy = true;
+        self.started_at = Some(Instant::now());
+        self.current_stage = "Checking the plan".into();
+        self.status = "Reading the files and checking the destination. Nothing is converted yet.".into();
+        self.needs_redraw = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = methods::plan(&request).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::MethodPlan(request, result));
+        });
+    }
+    fn start_method_run(&mut self) {
+        if self.busy {
+            return;
+        }
+        let request = match self.methods.request(&self.method_context()) {
+            Ok(r) => r,
+            Err(e) => {
+                self.status = e;
+                self.needs_redraw = true;
+                return;
+            }
+        };
+        if !matches!(&self.methods.planned, Some((planned, plan)) if *planned == request && plan["run_ready"] == true) {
+            self.status = "Preview and approve the current settings first.".into();
+            self.needs_redraw = true;
+            return;
+        }
+        clear_job_cancel();
+        let (workflow, source, output) = match &request {
+            methods::MethodRequest::Recompress { source, output, .. } => ("gguf_recompression", source.clone(), output.clone()),
+            methods::MethodRequest::Adaptive { source, output_dir, .. } => ("adaptive_quantization", source.clone(), output_dir.clone()),
+            methods::MethodRequest::Pq25 { job, .. } => ("pq25_encode", job.source.clone(), job.output.clone()),
+            methods::MethodRequest::PickBest { evidence, .. } => ("hybrid_select", evidence.clone(), evidence.clone()),
+        };
+        let mode = methods::NAMES[self.methods.method.min(methods::NAMES.len() - 1)];
+        let job_id = record_job_start(workflow, &source, &output, mode, "Running").unwrap_or_else(|_| "method_job".into());
+        self.job_history = load_job_history().unwrap_or_default();
+        self.history_rows = history_rows(&self.job_history);
+        self.methods.planned = None;
+        self.methods.result = None;
+        self.methods.running = true;
+        self.busy = true;
+        self.started_at = Some(Instant::now());
+        self.log_tail.clear();
+        self.completed_stages.clear();
+        self.current_stage = format!("Running: {mode}");
+        self.status = "Working. Live messages appear below; Cancel stops at the next safe point.".into();
+        self.needs_redraw = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = methods::run(&request, &mut |line: &str| {
+                let _ = tx.send(WorkerEvent::Log(line.chars().take(2048).collect()));
+            })
+            .map_err(|e| e.to_string());
+            match &result {
+                Ok(v) => {
+                    let artifact = v["output"].as_str().map(PathBuf::from);
+                    let _ = finish_job_history(&job_id, "COMPLETED_NOT_QUALITY_VERIFIED", artifact.as_deref(), v["headline"].as_str().unwrap_or("Finished"));
+                }
+                Err(e) => {
+                    let _ = finish_job_history(&job_id, if is_job_cancelled() { "CANCELLED" } else { "FAILED" }, None, e);
+                }
+            }
+            let _ = tx.send(WorkerEvent::MethodRun(result));
+        });
+    }
     fn start_optimizer_advice(&mut self) {
         if native_source(&self.source){self.start_native_plan();return;}
         if self.busy {
@@ -1583,7 +1707,7 @@ impl Workstation {
             return;
         }
         request_job_cancel();
-        if self.native_running {self.status="Cancellation requested. Waiting for the current tensor or plan to finish safely.".into();self.needs_redraw=true;return;}
+        if self.native_running || self.methods.running {self.status="Cancellation requested. Waiting for the current tensor or plan to finish safely.".into();self.needs_redraw=true;return;}
         self.busy = false;
         self.current_stage = "Cancelled by user".into();
         self.last_elapsed = self.started_at.take().map(|s| s.elapsed());
@@ -2284,6 +2408,50 @@ impl Workstation {
                         Err(e)=>{self.current_stage=if is_job_cancelled(){"Cancelled".into()}else{"Conversion failed".into()};self.status=format!("Native conversion: {e}");}
                     }
                 }
+                WorkerEvent::MethodPlan(request, result) => {
+                    self.methods.running = false;
+                    let read_only = matches!(request, methods::MethodRequest::PickBest { .. });
+                    match result {
+                        _ if is_job_cancelled() => {
+                            self.current_stage = "Cancelled".into();
+                            self.status = "Plan cancelled.".into();
+                            self.methods.planned = None;
+                        }
+                        // Picking the best measured file runs nothing: its answer is the result.
+                        Ok(value) if read_only => {
+                            self.current_stage = "Measurements ranked".into();
+                            self.status = "Ranked the supplied measurements. No model was run.".into();
+                            self.methods.result = Some(value);
+                        }
+                        Ok(value) => {
+                            self.current_stage = "Plan ready".into();
+                            self.status = if value["run_ready"] == true {
+                                "Review the plan and approve it to run.".into()
+                            } else {
+                                "Preflight blocked: see the plan.".into()
+                            };
+                            self.methods.planned = Some((request, value));
+                        }
+                        Err(e) => {
+                            self.current_stage = "Plan blocked".into();
+                            self.status = format!("Preflight failed: {e}");
+                        }
+                    }
+                }
+                WorkerEvent::MethodRun(result) => {
+                    self.methods.running = false;
+                    match result {
+                        Ok(value) => {
+                            self.current_stage = "Finished".into();
+                            self.status = value["headline"].as_str().unwrap_or("Finished").to_owned();
+                            self.methods.result = Some(value);
+                        }
+                        Err(e) => {
+                            self.current_stage = if is_job_cancelled() { "Cancelled".into() } else { "Failed".into() };
+                            self.status = format!("Run stopped: {e}");
+                        }
+                    }
+                }
                 WorkerEvent::StandaloneProbed(Ok(probe)) => {
                     self.status = format!(
                         "Metadata inspected: {} ({}). {}",
@@ -2534,6 +2702,7 @@ impl Workstation {
             Focus::UncRefusalSuite => &mut self.unc_refusal_suite,
             Focus::UncTaskSuite => &mut self.unc_task_suite,
             Focus::ComparePrompt => &mut self.compare_prompt,
+            Focus::Method(i) => &mut self.methods.texts[i.min(methods::N_TEXTS - 1)],
         };
         if self.control_held {
             if let Key::Character(ref key) = event.logical_key {
@@ -2581,6 +2750,8 @@ impl Workstation {
             .as_ref()
             .is_some_and(|(prior, _)| self.optimize_request().is_ok_and(|now| now == *prior));
         let source_is_current = self.inspected_source.as_deref() == Some(self.source.as_str());
+        let method_request = self.methods.request(&self.method_context());
+        let method_model_bytes = self.method_context().model_bytes;
         let previous_precision = self.precision();
         let auto_generated_output =
             self.output == default_output_in(&self.source, previous_precision, &self.opt_output);
@@ -2640,6 +2811,10 @@ impl Workstation {
         let native_refine=&mut self.native_refine;
         let native_planned=self.native_planned.as_ref();
         let native_result=self.native_result.as_ref();
+        let methods_state = &mut self.methods;
+        let mut method_file: Option<usize> = None;
+        let mut method_plan = false;
+        let mut method_run = false;
         let unc_trace = &mut self.unc_trace;
         let unc_output = &mut self.unc_output;
         let unc_strength = &mut self.unc_strength;
@@ -2900,6 +3075,73 @@ impl Workstation {
                 go = home.go;
             }
             open_recent = home.open;
+        } else if screen == look::Screen::Quantize && methods_state.method != methods::GUIDED {
+            let method = methods_state.method;
+            let (title, about, needs_model) = match method {
+                methods::RECOMPRESS => ("Recompress an existing GGUF", "Shrink chosen parts of a model that is already quantized (for example a Q8_0 file) without going back to the original. Only the parts you pick are made smaller; every other tensor is copied byte for byte and checked afterwards. Quality is judged against this file, so test the result.", true),
+                methods::ADAPTIVE => ("Adaptive search under an error budget", "Gives each tensor its own precision from measured sensitivity scores, builds several sizes, answers your test questions with each one on the CPU, and keeps the smallest size whose score drops by no more than the budget. Needs the original F16, BF16 or F32 GGUF.", true),
+                methods::PQ25 => ("PQ25 encode of a PLE table range", "Encodes one range of a Qwen4 per-layer embedding table (stored as Q5_0) into the compact PQ25 format with your dictionary files. The CPU encoder is the exact reference; a GPU worker is checked row by row against it. Writes a raw payload for the shard and assembly steps, not a finished model.", true),
+                _ => ("Pick the best measured file", "Reads a quality evidence file with measured task scores, speed and memory, and picks the smallest file that keeps quality, saves at least the set percentage and keeps the set share of the speed. It only ranks measurements you already have; it runs no model.", false),
+            };
+            let focused = match new_focus { Some(Focus::Method(i)) => Some(i), _ => None };
+            let current = method_request.as_ref().ok();
+            let output = match (method, current) {
+                (methods::ADAPTIVE, Some(methods::MethodRequest::Adaptive { output_dir, .. })) => output_dir.display().to_string(),
+                (methods::PICK_BEST, _) => "Nothing is written; export the report if you want to keep it".to_string(),
+                _ => folder_words(opt_output),
+            };
+            let view = screens::MethodView {
+                method,
+                title,
+                about,
+                needs_model,
+                model: &model_view,
+                fields: methods_state.fields(method_model_bytes, focused),
+                output,
+                blocker: method_request.as_ref().err().cloned(),
+                job: &job_view,
+                plan: methods_state.plan_view(current),
+                result: methods_state.result_view(),
+            };
+            let mut p = look::Paint::new(&mut cmds, &screen_pointer);
+            let a = screens::method_page(&mut p, &mut self.icons, area, scroll, &view);
+            content_height = a.height;
+            if let Some(m) = a.method {
+                methods_state.method = m;
+                new_focus = None;
+            }
+            if let Some((id, k)) = a.choice {
+                methods_state.choices[id] = k;
+            }
+            if let Some(id) = a.clear_file {
+                methods_state.files[id].clear();
+            }
+            if let Some(id) = a.text {
+                new_focus = Some(Focus::Method(id));
+            }
+            method_file = a.file;
+            browse_model |= a.choose_file;
+            browse_folder |= a.choose_folder;
+            browse_opt_out |= a.choose_output;
+            method_plan |= a.preview;
+            method_run |= a.approve;
+            cancel_job |= a.cancel;
+            if let Some(path) = methods_state.result_output() {
+                if a.open_folder {
+                    open_folder_target = path.parent().map(Path::to_path_buf);
+                }
+            }
+            if a.export {
+                if let Some(result) = &methods_state.result {
+                    let base = methods_state.result_output().or_else(|| match current {
+                        Some(methods::MethodRequest::PickBest { evidence, .. }) => Some(evidence.clone()),
+                        _ => None,
+                    });
+                    if let Some(base) = base {
+                        export_report_json = Some((base.with_extension("method-report.json"), result.clone()));
+                    }
+                }
+            }
         } else if screen == look::Screen::Quantize {
             let this_computer = detected_gpus
                 .iter()
@@ -3027,6 +3269,9 @@ impl Workstation {
             let mut p = look::Paint::new(&mut cmds, &screen_pointer);
             let a = screens::quantize(&mut p, &mut self.icons, area, scroll, &view);
             content_height = a.height;
+            if let Some(m) = a.method {
+                methods_state.method = m;
+            }
             browse_model |= a.choose_file;
             browse_folder |= a.choose_folder;
             if let Some(goal) = a.goal {
@@ -4322,6 +4567,13 @@ impl Workstation {
                 self.needs_redraw = true;
             }
         }
+        if let Some(id) = method_file {
+            let (title, filter) = methods::file_dialog(id);
+            if let Some(picked) = pick_any_file(title, filter) {
+                self.methods.files[id] = picked.to_string_lossy().into_owned();
+                self.needs_redraw = true;
+            }
+        }
         if browse_model {
             if let Some(picked) = pick_model_file() {
                 self.set_source(&picked);
@@ -4453,6 +4705,10 @@ impl Workstation {
             self.start_plan();
         } else if recipe_plan {
             self.start_recipe_plan();
+        } else if method_plan {
+            self.start_method_plan();
+        } else if method_run {
+            self.start_method_run();
         } else if advise {
             self.start_optimizer_advice();
         } else if opt_run {
@@ -5162,6 +5418,104 @@ mod tests {
             data.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
         }
         let _ = std::fs::write(dir.join(format!("ojon_{name}.ppm")), data);
+    }
+
+    /// Each extra Quantize method is reachable from its tab and draws its page.
+    /// Frames go to OJON_FRAME_DIR when set (convert with ffmpeg to PNG).
+    #[test]
+    fn extra_quantize_methods_render_and_switch() {
+        let mut ws = Workstation::new();
+        ws.modal = None;
+        ws.source.clear();
+        ws.go_to(look::Screen::Quantize);
+        let out = std::env::var_os("OJON_FRAME_DIR").map(PathBuf::from);
+        for (index, name) in methods::NAMES.iter().enumerate().skip(1) {
+            ws.scroll = 0.0;
+            assert!(click(&mut ws, name), "{name} tab");
+            assert_eq!(ws.methods.method, index, "{name}");
+            assert!(!ws.busy, "switching method never starts a job");
+            if let Some(dir) = &out {
+                save_frame(&mut ws, dir, &format!("method_{index}"));
+            }
+        }
+        // A typed setting takes focus and receives text; a choice chip changes the setting.
+        ws.methods.method = methods::PQ25;
+        ws.scroll = 300.0;
+        assert!(click(&mut ws, "NVIDIA CUDA worker"));
+        assert_eq!(ws.methods.choices[methods::C_ENCODER], 1);
+        assert!(click(&mut ws, "GPU worker"));
+        // Without a model Preview is disabled and explains why.
+        ws.methods.method = methods::RECOMPRESS;
+        ws.scroll = 400.0;
+        assert!(click(&mut ws, "Preview plan"));
+        assert!(!ws.busy);
+        assert!(click(&mut ws, "Guided"));
+        assert_eq!(ws.methods.method, methods::GUIDED);
+    }
+
+    /// Plans each extra method against real files (no conversion, no GPU):
+    /// OJON_METHOD_Q8 (already-quantized GGUF), OJON_METHOD_F16 (original GGUF),
+    /// OJON_METHOD_SCORES (sensitivity JSON for it), OJON_FRAME_DIR for frames. Run with --ignored.
+    #[test]
+    #[ignore]
+    fn extra_quantize_methods_plan_real_files() {
+        let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+        let out = env("OJON_FRAME_DIR");
+        let wait = |ws: &mut Workstation| {
+            let end = Instant::now() + Duration::from_secs(600);
+            while ws.busy && Instant::now() < end {
+                ws.poll();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            ws.poll();
+        };
+        let mut ws = Workstation::new();
+        ws.modal = None;
+        ws.go_to(look::Screen::Quantize);
+        ws.opt_output = env("OJON_METHOD_OUT").map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let plan =|ws: &mut Workstation, source: &Path, method: usize, name: &str| {
+            ws.set_source(source);
+            wait(ws);
+            ws.methods.method = method;
+            ws.start_method_plan();
+            wait(ws);
+            println!("METHOD_PLAN {name}: status={} plan={}", ws.status,
+                ws.methods.planned.as_ref().map(|p| p.1.to_string()).or_else(|| ws.methods.result.as_ref().map(|r| r.to_string())).unwrap_or_default());
+            if let Some(dir) = &out {
+                ws.scroll = 600.0;
+                save_frame(ws, dir, &format!("method_plan_{name}"));
+            }
+        };
+        if let Some(q8) = env("OJON_METHOD_Q8") {
+            ws.methods.choices[methods::C_SCOPE] = 1;
+            plan(&mut ws, &q8, methods::RECOMPRESS, "recompress");
+            ws.methods.choices[methods::C_SCOPE] = 0;
+            plan(&mut ws, &q8, methods::RECOMPRESS, "recompress_experts");
+            ws.methods.files[methods::F_BASE_BOOK] = q8.to_string_lossy().into_owned();
+            ws.methods.files[methods::F_RESIDUAL_BOOK] = q8.to_string_lossy().into_owned();
+            ws.methods.files[methods::F_GRAM] = q8.to_string_lossy().into_owned();
+            plan(&mut ws, &q8, methods::PQ25, "pq25");
+        }
+        if let Some(f16) = env("OJON_METHOD_F16") {
+            // Without real scores, write a clearly labelled synthetic file that only proves the wiring.
+            let scores = env("OJON_METHOD_SCORES").unwrap_or_else(|| {
+                let info = inspect_gguf(&f16).unwrap();
+                let tensors: Vec<serde_json::Value> = ojon_backend::inspect_gguf_tensors(&f16).unwrap().into_iter()
+                    .filter(|t| t.shape.len() >= 2 && t.elements >= 65536 && t.shape[0] % 256 == 0 && t.name.starts_with("blk.") && t.name.ends_with(".weight"))
+                    .enumerate().map(|(i, t)| serde_json::json!({"name": t.name, "sensitivity": 1.0 / (1.0 + i as f64)})).collect();
+                let path = ws.opt_output.trim().is_empty().then(std::env::temp_dir).unwrap_or_else(|| PathBuf::from(ws.opt_output.trim())).join("synthetic-wiring-test.tensor-sensitivity.json");
+                std::fs::write(&path, serde_json::json!({"schema":"ojon.tensor_sensitivity.v1","source_file_bytes":info.file_bytes,
+                    "architecture":info.architecture,"calibration_protocol":"SYNTHETIC WIRING TEST ONLY: not a measurement","tensors":tensors}).to_string()).unwrap();
+                path
+            });
+            ws.methods.files[methods::F_SCORES] = scores.to_string_lossy().into_owned();
+            plan(&mut ws, &f16, methods::ADAPTIVE, "adaptive");
+        }
+        if let Some(evidence) = env("OJON_METHOD_EVIDENCE") {
+            ws.methods.files[methods::F_EVIDENCE] = evidence.to_string_lossy().into_owned();
+            let source = PathBuf::from(ws.source.clone());
+            plan(&mut ws, &source, methods::PICK_BEST, "pick_best");
+        }
     }
 
     #[test]

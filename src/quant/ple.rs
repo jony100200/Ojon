@@ -9,6 +9,11 @@ mod shards;
 pub use shards::{PleShardTable, PLE_SHARD_ROWS};
 mod gguf_pack;
 pub use gguf_pack::assemble_ple_gguf;
+mod encode_range;
+pub use encode_range::{
+    backend_name, encode_ple_range, load_ple_encoder, locate_ple_q5_table, PleEncodeJob,
+    PleEncodeReport, PleSourceTable, MAX_ENCODE_ROWS, PLE_SOURCE_ROW_BYTES,
+};
 
 pub const ROW_BYTES: usize = 25;
 pub const ROW_DIM: usize = 128;

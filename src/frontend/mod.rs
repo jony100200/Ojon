@@ -5,6 +5,7 @@
 mod job_events;
 mod model_library;
 mod look;
+mod methods;
 mod screens;
 mod workstation;
 

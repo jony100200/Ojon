@@ -405,6 +405,215 @@ fn compare_card(p: &mut Paint, left: f32, y: f32, width: f32, v: &CompareView, t
 }
 
 // ---------------------------------------------------------------- Quantize
+/// The method tabs above every Quantize page. Returns the tab clicked, if any.
+fn method_tabs(p: &mut Paint, left: f32, y: f32, width: f32, current: usize, busy: bool) -> (f32, Option<usize>) {
+    let mut picked = None;
+    let mut x = left;
+    for (i, name) in super::methods::NAMES.iter().enumerate() {
+        let w = (measure_text(name, 13.0, i == current) + 28.0).round();
+        if x + w > left + width {
+            break;
+        }
+        let chip = Rect::from_min_size(Vec2::new(x, y), Vec2::new(w, 32.0));
+        let on = i == current;
+        let hot = p.hovered(chip);
+        let border = if on { accent() } else if hot { mix(line(), muted(), 0.3) } else { line() };
+        p.fill(chip, if on { mix(panel(), accent(), 0.12) } else { panel() }, 8.0, Some(border));
+        p.centred(name, chip, 13.0, on, if on { look::text() } else { muted() });
+        if p.clicked(chip) && !on && !busy {
+            picked = Some(i);
+        }
+        x += w + 8.0;
+    }
+    (y + 52.0, picked)
+}
+
+/// One settings row of an extra method.
+pub enum Field {
+    /// A file chosen with a dialog; `set` is false while `value` is the hint.
+    File { id: usize, label: &'static str, value: String, set: bool },
+    /// A short typed value.
+    Text { id: usize, label: &'static str, value: String, focused: bool },
+    /// One of a few options.
+    Choice { id: usize, label: &'static str, options: Vec<&'static str>, selected: usize },
+}
+
+pub struct MethodView<'a> {
+    pub method: usize,
+    pub title: &'static str,
+    pub about: &'static str,
+    pub needs_model: bool,
+    pub model: &'a ModelView,
+    pub fields: Vec<Field>,
+    pub output: String,
+    /// Why Preview cannot run yet, if it cannot.
+    pub blocker: Option<String>,
+    pub job: &'a JobView,
+    pub plan: Option<PlanView>,
+    pub result: Option<ResultView>,
+}
+
+#[derive(Default)]
+pub struct MethodActions {
+    pub method: Option<usize>,
+    pub file: Option<usize>,
+    pub clear_file: Option<usize>,
+    pub text: Option<usize>,
+    pub choice: Option<(usize, usize)>,
+    pub choose_file: bool,
+    pub choose_folder: bool,
+    pub choose_output: bool,
+    pub preview: bool,
+    pub approve: bool,
+    pub cancel: bool,
+    pub open_folder: bool,
+    pub export: bool,
+    pub height: f32,
+}
+
+/// The page of one extra method: what it does, its settings, plan, then run.
+pub fn method_page(p: &mut Paint, icons: &mut IconAtlas, area: Rect, scroll: f32, v: &MethodView) -> MethodActions {
+    let mut a = MethodActions::default();
+    p.begin(area);
+    let (left, width) = column(area, 848.0);
+    let mut y = area.min.y + 44.0 - scroll;
+    y = page_title(p, left, y, "Quantize Model", "Choose a method. Every method shows its plan first and runs only after you approve it.", width);
+    let (ny, pick) = method_tabs(p, left, y, width, v.method, v.job.busy);
+    y = ny;
+    a.method = pick;
+
+    let about = wrap(v.about, 13.5, width - 44.0, 5);
+    let card = Rect::from_min_size(Vec2::new(left, y), Vec2::new(width, 52.0 + about.len() as f32 * 20.0));
+    p.card(card);
+    p.text(v.title, Vec2::new(left + 22.0, y + 16.0), 15.5, true, look::text());
+    let mut ly = y + 44.0;
+    for row in &about {
+        p.text(row, Vec2::new(left + 22.0, ly), 13.5, false, muted());
+        ly += 20.0;
+    }
+    y = card.max.y + 30.0;
+
+    let mut step = 1;
+    if v.needs_model {
+        y = step_heading(p, left, y, width, &format!("Step {step} — Choose Model"), "");
+        let (ny, m) = model_card(p, icons, left, y, width, v.model, accent());
+        y = ny;
+        a.choose_file = m.file && !v.job.busy;
+        a.choose_folder = m.folder && !v.job.busy;
+        step += 1;
+    }
+
+    y = step_heading(p, left, y, width, &format!("Step {step} — Settings"), "Kept until you close Ojon");
+    step += 1;
+    let row_h = 50.0;
+    let settings = Rect::from_min_size(Vec2::new(left, y), Vec2::new(width, 16.0 + v.fields.len() as f32 * row_h));
+    p.card(settings);
+    let label_w = 160.0;
+    for (i, field) in v.fields.iter().enumerate() {
+        let ry = y + 14.0 + i as f32 * row_h;
+        let x = left + 22.0;
+        let vx = x + label_w;
+        let room = width - 44.0 - label_w;
+        let row = Rect::from_min_size(Vec2::new(vx, ry), Vec2::new(room, 36.0));
+        match field {
+            Field::File { id, label, value, set } => {
+                p.centred_y(label, x, row, 13.5, true, look::text());
+                let choose = Rect::from_min_size(Vec2::new(row.max.x - 96.0, ry), Vec2::new(96.0, 36.0));
+                let mut text_room = room - 110.0;
+                if *set {
+                    let clear = Rect::from_min_size(Vec2::new(choose.min.x - 8.0 - 64.0, ry), Vec2::new(64.0, 36.0));
+                    if p.button(clear, "Clear", Button::Secondary) && !v.job.busy {
+                        a.clear_file = Some(*id);
+                    }
+                    text_room -= 72.0;
+                }
+                p.fitted(value, Vec2::new(vx, ry + 10.0), 13.0, false, text_room, if *set { look::text() } else { muted() });
+                if p.button(choose, "Choose…", Button::Secondary) && !v.job.busy {
+                    a.file = Some(*id);
+                }
+            }
+            Field::Text { id, label, value, focused } => {
+                p.centred_y(label, x, row, 13.5, true, look::text());
+                let boxed = Rect::from_min_size(row.min, Vec2::new(room.min(260.0), 36.0));
+                p.fill(boxed, canvas(), 8.0, Some(if *focused { accent() } else { line() }));
+                p.centred_y(value, boxed.min.x + 12.0, boxed, 13.5, false, look::text());
+                if *focused {
+                    let cx = boxed.min.x + 13.0 + measure_text(value, 13.5, false);
+                    p.line(Vec2::new(cx, boxed.min.y + 9.0), Vec2::new(cx, boxed.max.y - 9.0), accent());
+                }
+                if p.clicked(boxed) && !v.job.busy {
+                    a.text = Some(*id);
+                }
+            }
+            Field::Choice { id, label, options, selected } => {
+                p.centred_y(label, x, row, 13.5, true, look::text());
+                let mut cx = vx;
+                for (k, option) in options.iter().enumerate() {
+                    let w = (measure_text(option, 13.0, false) + 24.0).round();
+                    if cx + w > row.max.x {
+                        break;
+                    }
+                    let chip = Rect::from_min_size(Vec2::new(cx, ry + 2.0), Vec2::new(w, 32.0));
+                    let on = k == *selected;
+                    let hot = p.hovered(chip);
+                    let border = if on { accent() } else if hot { mix(line(), muted(), 0.3) } else { line() };
+                    p.fill(chip, if on { mix(panel(), accent(), 0.1) } else { panel() }, 8.0, Some(border));
+                    p.centred(option, chip, 13.0, false, if on { look::text() } else { muted() });
+                    if p.clicked(chip) && !on && !v.job.busy {
+                        a.choice = Some((*id, k));
+                    }
+                    cx += w + 8.0;
+                }
+            }
+        }
+    }
+    y = settings.max.y + 30.0;
+
+    y = step_heading(p, left, y, width, &format!("Step {step} — Review and Start"), "");
+    if v.job.busy {
+        let (ny, stop) = job_panel(p, left, y, width, v.job, accent());
+        y = ny;
+        a.cancel = stop;
+    } else {
+        let review = Rect::from_min_size(Vec2::new(left, y), Vec2::new(width, 126.0));
+        p.card(review);
+        let x = left + 22.0;
+        p.text("Saves to", Vec2::new(x, y + 20.0), 13.5, false, muted());
+        p.fitted(&v.output, Vec2::new(x + 96.0, y + 20.0), 13.5, false, width - 44.0 - 96.0 - 130.0, look::text());
+        a.choose_output = p.button(Rect::from_min_size(Vec2::new(review.max.x - 22.0 - 120.0, y + 12.0), Vec2::new(120.0, 34.0)), "Change folder", Button::Secondary);
+        let preview = Rect::from_min_size(Vec2::new(review.max.x - 22.0 - 150.0, review.max.y - 54.0), Vec2::new(150.0, 36.0));
+        match &v.blocker {
+            None => a.preview = p.button(preview, "Preview plan", Button::Primary),
+            Some(why) => {
+                p.fill(preview, raised(), 8.0, None);
+                p.centred("Preview plan", preview, 14.0, false, muted());
+                p.fitted(why, Vec2::new(x, preview.min.y + 10.0), 13.0, false, width - 44.0 - 170.0, warn());
+            }
+        }
+        y = review.max.y + 20.0;
+    }
+    if let Some(plan) = &v.plan {
+        let buttons: &[(&str, Button)] = if plan.ready && !v.job.busy { &[("Approve and run", Button::Primary)] } else { &[] };
+        let (ny, hit) = report_card(p, left, y, width, &plan.headline, if plan.ready { accent() } else { warn() }, &plan.lines, buttons);
+        y = ny;
+        a.approve = hit.is_some();
+    }
+    if let Some(result) = &v.result {
+        let buttons: &[(&str, Button)] = if result.has_output { &[("Export report", Button::Secondary), ("Show in folder", Button::Primary)] } else { &[("Export report", Button::Secondary)] };
+        let (ny, hit) = report_card(p, left, y, width, &result.headline, if result.accepted { good() } else { warn() }, &result.lines, buttons);
+        y = ny;
+        match hit {
+            Some(0) => a.export = true,
+            Some(_) => a.open_folder = true,
+            None => {}
+        }
+    }
+    y = status_line(p, left, y, width, &v.job.status);
+    a.height = y + scroll - area.min.y + 40.0;
+    p.end();
+    a
+}
+
 pub struct QuantizeView<'a> {
     pub native: bool,
     pub native_profile: usize,
@@ -424,6 +633,7 @@ pub struct QuantizeView<'a> {
 
 #[derive(Default)]
 pub struct QuantizeActions {
+    pub method: Option<usize>,
     pub native_profile: Option<usize>,
     pub toggle_refine: bool,
     pub compare: CompareActions,
@@ -453,6 +663,9 @@ pub fn quantize(p: &mut Paint, icons: &mut IconAtlas, area: Rect, scroll: f32, v
     let ready = v.model.state == ModelState::Ready;
 
     y = page_title(p, left, y, "Quantize Model", "Make the model use less memory while keeping as much of its quality as is practical.", width);
+    let (ny, pick) = method_tabs(p, left, y, width, super::methods::GUIDED, v.job.busy);
+    y = ny;
+    a.method = pick;
     y = stepper(p, left, y, width, &["Choose Model", "Choose Goal", "Review & Start"], if ready { 2 } else { 0 }, accent());
 
     y = step_heading(p, left, y, width, "Step 1 — Choose Model", "");
@@ -618,6 +831,8 @@ fn native_quantize(p: &mut Paint, icons: &mut IconAtlas, area: Rect, scroll:f32,
     let (left,width)=column(area,848.0);
     let mut y=area.min.y+44.0-scroll;
     y=page_title(p,left,y,"Quantize Safetensors","CPU-streamed weight conversion for image and video models. Test the result in your target GPU runtime.",width);
+    let (ny,pick)=method_tabs(p,left,y,width,super::methods::GUIDED,v.job.busy);
+    y=ny;a.method=pick;
     y=step_heading(p,left,y,width,"Step 1 — Choose original model","");
     let (ny,m)=model_card(p,icons,left,y,width,v.model,accent());
     y=ny;
