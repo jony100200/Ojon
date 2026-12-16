@@ -145,6 +145,8 @@ pub struct ModelTopology {
     pub effective_bpw: f64,
     pub block_count: usize,
     pub embedding_length: u64,
+    /// Per-layer K/V output widths, only for recognized complete projection layouts.
+    pub kv_projection_widths: Option<Vec<[u64; 2]>>,
     pub expert_count: usize,
     pub is_moe: bool,
     pub is_high_precision_source: bool,
@@ -153,7 +155,90 @@ pub struct ModelTopology {
     pub role_type_breakdown: BTreeMap<String, BTreeMap<String, usize>>,
 }
 
+// Derive conventional attention geometry from tensor descriptors, not model size.
+fn kv_projection_widths(
+    architecture: Option<&str>,
+    split_count: Option<u16>,
+    blocks: usize,
+    embedding: u64,
+    tensors: &[GgufTensor],
+) -> Option<Vec<[u64; 2]>> {
+    if !matches!(
+        architecture,
+        Some("llama" | "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe")
+    ) || split_count.unwrap_or(1) != 1
+        || blocks == 0
+        || embedding == 0
+    {
+        return None;
+    }
+    let mut layers = BTreeMap::<usize, [Option<u64>; 2]>::new();
+    for tensor in tensors {
+        let Some(rest) = tensor.name.strip_prefix("blk.") else {
+            continue;
+        };
+        let Some((index, name)) = rest.split_once('.') else {
+            continue;
+        };
+        let slot = match name {
+            "attn_k.weight" => 0,
+            "attn_v.weight" => 1,
+            _ => continue,
+        };
+        let index = index.parse::<usize>().ok()?;
+        if index >= blocks
+            || tensor.shape.len() != 2
+            || tensor.shape[0] != embedding
+            || tensor.shape[1] == 0
+        {
+            return None;
+        }
+        if layers.entry(index).or_default()[slot]
+            .replace(tensor.shape[1])
+            .is_some()
+        {
+            return None;
+        }
+    }
+    if layers.len() != blocks {
+        return None;
+    }
+    layers.into_values().map(|[k, v]| Some([k?, v?])).collect()
+}
+
+/// Unpadded KV payload only, excluding allocator, runtime and attention scratch.
+/// Uses actual GGML block sizes; incompatible row widths are unavailable.
+fn kv_payload_bytes(widths: &[[u64; 2]], context: u32, types: [u32; 2]) -> Option<u64> {
+    if widths.is_empty() {
+        return None;
+    }
+    let mut per_token = 0u64;
+    for widths in widths {
+        for (&width, storage_type) in widths.iter().zip(types) {
+            if !matches!(storage_type, 1 | 8 | 2) {
+                return None;
+            }
+            let (elements, bytes) = ggml_type_block_info(storage_type)?;
+            if width == 0 || width % elements != 0 {
+                return None;
+            }
+            per_token = per_token.checked_add((width / elements).checked_mul(bytes)?)?;
+        }
+    }
+    per_token.checked_mul(u64::from(context))
+}
+
 impl ModelTopology {
+    /// Explicit payload comparison for conventional GGML cache storage types.
+    /// Does not replace the conservative runtime admission estimate.
+    pub fn estimate_kv_payload(&self, context: u32, k_type: u32, v_type: u32) -> Option<u64> {
+        kv_payload_bytes(
+            self.kv_projection_widths.as_deref()?,
+            context,
+            [k_type, v_type],
+        )
+    }
+
     pub fn estimate_runtime_memory(
         &self,
         context_tokens: u32,
@@ -208,6 +293,14 @@ impl ModelTopology {
             "storage_type_histogram": self.storage_type_histogram,
             "role_type_breakdown": self.role_type_breakdown,
             "runtime_memory_estimate_4k": est_4k.as_json(),
+            "kv_payload_plan_4k": {
+                "context_tokens": 4096,
+                "payload_only": true,
+                "f16_f16_bytes": self.estimate_kv_payload(4096, 1, 1),
+                "q8_0_q8_0_bytes": self.estimate_kv_payload(4096, 8, 8),
+                "q8_0_q4_0_bytes": self.estimate_kv_payload(4096, 8, 2),
+                "q4_0_q4_0_bytes": self.estimate_kv_payload(4096, 2, 2),
+            },
         })
     }
 }
@@ -272,13 +365,22 @@ pub fn inspect_model_topology(path: &Path) -> io::Result<ModelTopology> {
         || role_type_breakdown.contains_key("router")
         || role_type_breakdown.contains_key("routed_expert");
 
+    let block_count = max_block_idx.map_or(0, |m| m + 1);
+    let kv_projection_widths = kv_projection_widths(
+        summary.architecture.as_deref(),
+        summary.split_count,
+        block_count,
+        embedding_length,
+        &tensors,
+    );
     Ok(ModelTopology {
         summary,
         total_parameters,
         payload_bytes,
         effective_bpw,
-        block_count: max_block_idx.map_or(0, |m| m + 1),
+        block_count,
         embedding_length,
+        kv_projection_widths,
         expert_count,
         is_moe,
         is_high_precision_source,
@@ -878,6 +980,40 @@ mod shard_tests {
         let pos = f.stream_position().unwrap();
         f.write_all(&vec![0u8; ((32 - pos % 32) % 32) as usize]).unwrap();
         f.write_all(&[0u8; 32]).unwrap();
+    }
+
+    #[test]
+    fn kv_payload_plans_use_projection_width_and_block_overhead() {
+        let tensor = |name: &str, width: u64| GgufTensor {
+            name: name.to_owned(),
+            elements: 512 * width,
+            shape: vec![512, width],
+            storage_type: 1,
+            relative_offset: 0,
+        };
+        let mut tensors = vec![
+            tensor("blk.0.attn_k.weight", 128),
+            tensor("blk.0.attn_v.weight", 64),
+            tensor("blk.1.attn_k.weight", 64),
+            tensor("blk.1.attn_v.weight", 64),
+        ];
+        let geometry = kv_projection_widths(Some("llama"), None, 2, 512, &tensors).unwrap();
+        assert_eq!(geometry, vec![[128, 64], [64, 64]]);
+        assert_eq!(kv_payload_bytes(&geometry, 4096, [1, 1]), Some(640 * 4096));
+        assert_eq!(kv_payload_bytes(&geometry, 4096, [8, 8]), Some(340 * 4096));
+        assert_eq!(kv_payload_bytes(&geometry, 4096, [8, 2]), Some(276 * 4096));
+        assert_eq!(kv_payload_bytes(&geometry, 4096, [2, 2]), Some(180 * 4096));
+        assert_eq!(kv_payload_bytes(&[], 1, [1, 1]), None);
+        assert_eq!(kv_payload_bytes(&[[33, 64]], 1, [8, 2]), None);
+        assert_eq!(kv_payload_bytes(&[[u64::MAX, 64]], 4096, [1, 1]), None);
+        assert_eq!(kv_payload_bytes(&geometry, 4096, [0, 1]), None);
+        assert!(kv_projection_widths(Some("llama"), Some(2), 2, 512, &tensors).is_none());
+        assert!(kv_projection_widths(Some("unknown"), None, 2, 512, &tensors).is_none());
+        tensors.push(tensor("blk.1.attn_v.weight", 64));
+        assert!(kv_projection_widths(Some("llama"), None, 2, 512, &tensors).is_none());
+        tensors.pop();
+        tensors.pop();
+        assert!(kv_projection_widths(Some("llama"), None, 2, 512, &tensors).is_none());
     }
 
     #[test]
