@@ -847,7 +847,7 @@ where
     // Stage and destination share a parent filesystem. Hard-linking publishes
     // with no replacement on either Windows or Linux; existing output fails.
     // The staging directory is cleaned by Drop, leaving only the final link.
-    fs::hard_link(&stage_file, &plan.output)?;
+    crate::jobs::publish_no_replace(&stage_file, &plan.output)?;
     let receipt = write_receipt(plan, &info).ok();
     Ok(QuantizeResult {
         output: plan.output.clone(),

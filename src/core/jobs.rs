@@ -755,3 +755,40 @@ mod tool_command_tests {
         assert_eq!(plain.get_program().to_string_lossy(), "llama-quantize");
     }
 }
+
+
+/// Publish a finished staging file at `output` without ever replacing an existing file.
+/// Hard link first (atomic, no replacement). Filesystems without hard links (exFAT: Windows
+/// returns ERROR_INVALID_FUNCTION, "Incorrect function") fall back to a same-volume move,
+/// still refusing to overwrite.
+pub fn publish_no_replace(staged: &Path, output: &Path) -> io::Result<()> {
+    match std::fs::hard_link(staged, output) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(link_err) => {
+            if output.exists() {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "output already exists"));
+            }
+            std::fs::rename(staged, output).map_err(|move_err| {
+                io::Error::new(move_err.kind(), format!("hard link failed ({link_err}); move failed ({move_err})"))
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::publish_no_replace;
+    #[test]
+    fn publishes_once_and_never_replaces() {
+        let dir = std::env::temp_dir().join(format!("ojon-publish-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, out) = (dir.join("a.tmp"), dir.join("b.tmp"), dir.join("out.gguf"));
+        std::fs::write(&a, b"first").unwrap();
+        std::fs::write(&b, b"second").unwrap();
+        publish_no_replace(&a, &out).unwrap();
+        assert!(publish_no_replace(&b, &out).is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), b"first");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

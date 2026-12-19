@@ -211,7 +211,7 @@ pub fn run_imatrix<F: FnMut(&str)>(plan: &ImatrixPlan, mut log: F) -> io::Result
     }
     // The llama.cpp imatrix file contains statistics rather than ordinary
     // model tensors, so do not try to prove model quality by parsing this file.
-    fs::hard_link(&tmp, &plan.output)?;
+    crate::jobs::publish_no_replace(&tmp, &plan.output)?;
     log(&format!(
         "[ojon] saved {} calibration bytes; task quality not evaluated",
         bytes
