@@ -60,6 +60,14 @@ pub fn main_precision_for(base: &str) -> io::Result<Precision> {
     Precision::from_str(name).map_err(invalid)
 }
 
+/// True when `path` is a single-file or first-shard Q8_0/Q6_K GGUF: the GUI then
+/// recompresses from it directly instead of refusing it.
+pub fn source_is_q8(path: &Path) -> bool {
+    inspect_sharded_gguf(path)
+        .map(|(info, _)| crate::llama::is_recompress_source(info.file_type))
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone)]
 pub struct RecipeJob {
     pub source: PathBuf,
@@ -96,6 +104,9 @@ pub struct RecipeJob {
     /// the best measured recipe that fits, e.g. to compare with another quant at
     /// exactly its size. Probes are the same, so a resumed run can re-target cheaply.
     pub target_bytes: Option<u64>,
+    /// Accept a Q8_0 source as the reference and recompress from it directly
+    /// (no BF16 round trip). Only Q8_0 is accepted; the reference logits are the Q8's.
+    pub from_q8: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -214,9 +225,11 @@ fn prepare_recipe_inner(job: RecipeJob, allow_finished: bool) -> io::Result<Reci
     if info.tensor_count == 0 {
         return Err(invalid("source GGUF has no tensors"));
     }
-    if !matches!(info.file_type, Some(0 | 1 | 32)) {
+    if job.from_q8 {
+        crate::llama::validate_source_precision(info.file_type, true).map_err(|e| invalid(e.to_string()))?;
+    } else if !matches!(info.file_type, Some(0 | 1 | 32)) {
         return Err(invalid(
-            "recipe search requires an original F32/F16/BF16 GGUF; never requantize an already compressed model",
+            "recipe search requires an original F32/F16/BF16 GGUF (or --from-q8 with a Q8_0 source); never requantize an already compressed model",
         ));
     }
     if !job.output_dir.is_dir() {
@@ -377,7 +390,7 @@ where
     let mtp_pin = mtp_block_pin(&plan.job.source, plan.job.base)?;
     fs::write(&tt_path, format!("{mtp_pin}{prefix}{}", render_full(levels)))?;
     let started = Instant::now();
-    let mut q = prepare_gguf(&plan.job.source, &out_path, &plan.job.quantize_tool, main_precision_for(plan.job.base)?, plan.job.threads)?
+    let mut q = crate::llama::prepare_gguf_source(&plan.job.source, &out_path, &plan.job.quantize_tool, main_precision_for(plan.job.base)?, plan.job.threads, plan.job.from_q8)?
         .with_tensor_type_file(&tt_path)?;
     let slab = crate::resource::current_gguf_slab_mib();
     q = q.with_max_buffer_mib(slab)?;
@@ -1478,6 +1491,7 @@ mod tests {
             source: dir.join("missing.gguf"), output_dir: dir.clone(), base: "q5_k", floor: "iq2_s", budget_kld: 0.01,
             quantize_tool: PathBuf::from("llama-quantize"), imatrix: None, imatrix_tool: None, threads: 4, kld,
             keep_probes: false, budget_p99: None, resume: false, eval_corpus: None, refine_boundaries: true, target_bytes: None,
+            from_q8: false,
         };
         assert!(prepare_recipe(RecipeJob { budget_p99: Some(-0.5), ..job.clone() }).is_err());
         assert!(prepare_recipe(RecipeJob { budget_kld: 2.0, ..job.clone() }).is_err());

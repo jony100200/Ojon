@@ -1201,6 +1201,7 @@ impl Workstation {
                     resume: false,
                     eval_corpus: None,
                     refine_boundaries: true, target_bytes: None,
+                    from_q8: ojon_backend::recipe_run::source_is_q8(std::path::Path::new(source.trim())),
                 })
                 .map_err(|e| e.to_string())?;
                 let path = plan.write_plan().map_err(|e| e.to_string())?;

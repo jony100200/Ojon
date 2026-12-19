@@ -119,6 +119,10 @@ pub struct QuantizePlan {
     pub max_buffer_mib: Option<u32>,
     pub source_info: GgufSummary,
     recompression: Option<Recompression>,
+    /// Source is a Q8_0 GGUF used as the best available original (owner rule:
+    /// recompress from Q8, never round-trip through BF16). Passes
+    /// --allow-requantize; every other quantized source is still refused.
+    from_q8: bool,
 }
 #[derive(Debug)]
 pub struct QuantizeResult {
@@ -136,7 +140,20 @@ pub fn prepare_gguf(
     precision: Precision,
     threads: usize,
 ) -> io::Result<QuantizePlan> {
-    prepare_gguf_inner(source, output, executable, precision, threads, None)
+    prepare_gguf_inner(source, output, executable, precision, threads, None, false)
+}
+
+/// Same as [`prepare_gguf`] but also accepts a Q8_0 source (and only Q8_0):
+/// the mixed-precision recipe then lowers each tensor from Q8 directly.
+pub fn prepare_gguf_source(
+    source: &Path,
+    output: &Path,
+    executable: &Path,
+    precision: Precision,
+    threads: usize,
+    from_q8: bool,
+) -> io::Result<QuantizePlan> {
+    prepare_gguf_inner(source, output, executable, precision, threads, None, from_q8)
 }
 
 /// Explicit lossy recompression of selected high-bit GGUF tensors.
@@ -149,7 +166,7 @@ pub fn prepare_recompress_gguf(
     threads: usize,
     scope: RecompressScope,
 ) -> io::Result<QuantizePlan> {
-    prepare_gguf_inner(source, output, executable, precision, threads, Some(scope))
+    prepare_gguf_inner(source, output, executable, precision, threads, Some(scope), false)
 }
 
 fn prepare_gguf_inner(
@@ -159,6 +176,7 @@ fn prepare_gguf_inner(
     precision: Precision,
     threads: usize,
     scope: Option<RecompressScope>,
+    from_q8: bool,
 ) -> io::Result<QuantizePlan> {
     if threads == 0 {
         return Err(bad("thread count must be greater than zero"));
@@ -197,7 +215,7 @@ fn prepare_gguf_inner(
             scope,
         )?)
     } else {
-        validate_original_precision(source_info.file_type)?;
+        validate_source_precision(source_info.file_type, from_q8)?;
         None
     };
     let output_filename = output
@@ -234,6 +252,7 @@ fn prepare_gguf_inner(
         max_buffer_mib: scope.map(|_| 64),
         source_info,
         recompression,
+        from_q8,
     })
 }
 
@@ -533,6 +552,41 @@ impl Recompression {
 
 /// Prevent accidental double quantization; unknown GGUF precision fails closed.
 /// GGUF general.file_type: 0=F32, 1=F16, 32=BF16.
+/// GGUF general.file_type of MOSTLY_Q8_0 and MOSTLY_Q6_K.
+pub const FILE_TYPE_Q8_0: u32 = 7;
+pub const FILE_TYPE_Q6_K: u32 = 18;
+
+/// Recompression sources: high-bit quants that still carry the model well.
+pub fn is_recompress_source(file_type: Option<u32>) -> bool {
+    matches!(file_type, Some(FILE_TYPE_Q8_0 | FILE_TYPE_Q6_K))
+}
+
+/// Quantize = original F32/F16/BF16. Recompress (explicit opt-in) = Q8_0 or Q6_K only.
+pub fn validate_source_precision(file_type: Option<u32>, recompress: bool) -> io::Result<()> {
+    if recompress {
+        return if is_recompress_source(file_type) {
+            Ok(())
+        } else {
+            Err(bad("recompression accepts only a Q8_0 or Q6_K GGUF source (general.file_type 7 or 18)"))
+        };
+    }
+    validate_original_precision(file_type)
+}
+
+#[cfg(test)]
+mod source_precision_tests {
+    use super::*;
+    #[test]
+    fn recompress_accepts_only_q8_and_q6() {
+        assert!(validate_source_precision(Some(7), true).is_ok());
+        assert!(validate_source_precision(Some(18), true).is_ok());
+        assert!(validate_source_precision(Some(15), true).is_err()); // Q4_K_M
+        assert!(validate_source_precision(Some(1), true).is_err()); // F16 is a quantize job
+        assert!(validate_source_precision(Some(7), false).is_err());
+        assert!(validate_source_precision(Some(32), false).is_ok());
+    }
+}
+
 pub(crate) fn validate_original_precision(file_type: Option<u32>) -> io::Result<()> {
     if !matches!(file_type, Some(0 | 1 | 32)) {
         return Err(bad("source must be original F32/F16/BF16 GGUF with known general.file_type; refusing lossy requantization"));
@@ -733,6 +787,8 @@ where
         cmd.arg("--allow-requantize")
             .arg("--tensor-type-file")
             .arg(types);
+    } else if plan.from_q8 {
+        cmd.arg("--allow-requantize");
     }
     if let Some(mib) = plan.max_buffer_mib {
         cmd.arg("--max-buffer-size").arg(mib.to_string());
