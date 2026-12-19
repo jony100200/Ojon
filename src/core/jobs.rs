@@ -218,13 +218,45 @@ const MAX_TOTAL_LOG_BYTES: usize = 8 * 1024 * 1024;
 /// picked up from PATH, and an older copy there fails with
 /// `0xc0000139` (entry point not found). Normalise to backslashes first.
 pub fn tool_command(tool: &Path) -> Command {
-    if cfg!(windows) {
-        let text = tool.to_string_lossy();
-        if text.contains('/') {
-            return Command::new(text.replace('/', "\\"));
+    let mut cmd = if cfg!(windows) && tool.to_string_lossy().contains('/') {
+        Command::new(tool.to_string_lossy().replace('/', "\\"))
+    } else {
+        Command::new(tool)
+    };
+    if let Some(path) = sycl_runtime_path(tool) {
+        cmd.env("PATH", path);
+        if std::env::var_os("ONEAPI_DEVICE_SELECTOR").is_none() {
+            cmd.env("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu");
         }
     }
-    Command::new(tool)
+    cmd
+}
+
+/// A SYCL llama.cpp build (ggml-sycl.dll beside the tool) needs Intel's oneAPI runtime
+/// DLLs. Without them Windows exits 0xC0000135 before the tool prints anything. Returns
+/// PATH with the installed runtime folders first, or None when the tool is not SYCL or
+/// no runtime is installed. The install root comes from ONEAPI_ROOT, else the standard
+/// install location; only folders that exist are added.
+fn sycl_runtime_path(tool: &Path) -> Option<std::ffi::OsString> {
+    if !cfg!(windows) || !tool.parent()?.join("ggml-sycl.dll").is_file() {
+        return None;
+    }
+    let root = std::env::var_os("ONEAPI_ROOT").map(PathBuf::from).or_else(|| {
+        std::env::var_os("ProgramFiles(x86)").map(|p| PathBuf::from(p).join("Intel").join("oneAPI"))
+    })?;
+    let parts = [
+        "compiler/latest/bin", "mkl/latest/bin", "tbb/latest/bin", "umf/latest/bin", "tcm/latest/bin",
+        "compiler/latest/bin/compiler", "dnnl/latest/bin",
+    ];
+    let mut dirs: Vec<PathBuf> = vec![tool.parent()?.to_path_buf()];
+    dirs.extend(parts.iter().map(|p| root.join(p)).filter(|d| d.is_dir()));
+    if dirs.len() == 1 {
+        return None;
+    }
+    if let Some(old) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&old));
+    }
+    std::env::join_paths(dirs).ok()
 }
 
 /// Streams stdout/stderr text from an existing, explicitly selected backend.

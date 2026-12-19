@@ -85,6 +85,8 @@ pub struct OptimizeWorkflowRequest {
     pub bench_generation_tokens: u32,
     pub bench_repetitions: u32,
     pub balanced_min_speed_ratio: f64,
+    /// Optional final file size target in bytes for the measured recipe search.
+    pub target_bytes: Option<u64>,
     /// Explicit persistent evaluator, if selected; None discovers installed server.
     pub server_tool: Option<PathBuf>,
     /// One-click default: when true and no imatrix path is given, an approved
@@ -114,6 +116,7 @@ impl OptimizeWorkflowRequest {
             bench_generation_tokens: 128,
             bench_repetitions: 3,
             balanced_min_speed_ratio: 0.85,
+            target_bytes: None,
             server_tool: None,
             auto_imatrix: false,
         }

@@ -22,6 +22,10 @@ pub enum Preset {
     Smallest,
     Balanced,
     Safest,
+    /// Full ladder q8_0 .. iq2_s, tight budget: each tensor class drops as low as the
+    /// measurements allow (iq2/q3 where it does not matter, q4-q6 where it does, q8 kept
+    /// where nothing lower passes). Highest quality at the lowest size; the studio default.
+    Studio,
 }
 
 impl Preset {
@@ -30,7 +34,8 @@ impl Preset {
             "smallest" => Ok(Preset::Smallest),
             "balanced" => Ok(Preset::Balanced),
             "safest" => Ok(Preset::Safest),
-            other => Err(invalid(format!("unknown preset '{other}'; use smallest, balanced or safest"))),
+            "studio" => Ok(Preset::Studio),
+            other => Err(invalid(format!("unknown preset '{other}'; use studio, smallest, balanced or safest"))),
         }
     }
 
@@ -39,6 +44,7 @@ impl Preset {
             Preset::Smallest => "smallest",
             Preset::Balanced => "balanced",
             Preset::Safest => "safest",
+            Preset::Studio => "studio",
         }
     }
 
@@ -48,6 +54,7 @@ impl Preset {
             Preset::Smallest => ("q4_k", "iq2_s", 0.02, 0.08),
             Preset::Balanced => ("q5_k", "iq3_s", 0.01, 0.05),
             Preset::Safest => ("q6_k", "q4_k", 0.005, 0.03),
+            Preset::Studio => ("q8_0", "iq2_s", 0.01, 0.05),
         }
     }
 
@@ -56,6 +63,7 @@ impl Preset {
             Preset::Smallest => "smallest file that keeps the output distribution within a relaxed budget; expect visible changes on hard prompts",
             Preset::Balanced => "default: near-q5 quality at the smallest size the measurements allow",
             Preset::Safest => "q6 base, tight budget; for models you will not re-test downstream",
+            Preset::Studio => "full q8..q2 ladder, tight budget: each part as low as it can go without measurable loss",
         }
     }
 }
@@ -83,6 +91,9 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
     let mut device: Option<String> = None;
     let mut chunks = 24u32;
     let mut target_bytes: Option<u64> = None;
+    let mut imatrix_file: Option<PathBuf> = None;
+    let mut perplexity_override: Option<PathBuf> = None;
+    let mut quantize_override: Option<PathBuf> = None;
     let mut threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4);
     let (mut confirm, mut resume, mut json, mut force_search) = (false, false, false, false);
     let text = |v: OsString, what: &str| -> io::Result<String> {
@@ -100,6 +111,9 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
             Some("--resume") => resume = true,
             Some("--json") => json = true,
             Some("--search") => force_search = true,
+            Some("--imatrix") => imatrix_file = Some(PathBuf::from(next_argument(&mut args, "importance matrix file")?)),
+            Some("--perplexity-tool") => perplexity_override = Some(PathBuf::from(next_argument(&mut args, "llama-perplexity path")?)),
+            Some("--quantize-tool") => quantize_override = Some(PathBuf::from(next_argument(&mut args, "llama-quantize path")?)),
             Some("--target-bytes") => target_bytes = Some(text(next_argument(&mut args, "target file size in bytes")?, "target-bytes")?.parse().map_err(|_| invalid("target-bytes must be a whole number of bytes"))?),
             _ => return Err(invalid(format!("unknown auto-quant option: {}", option.to_string_lossy()))),
         }
@@ -108,8 +122,13 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
     // and points at corpus-build, because calibration text is the biggest lever.
     let corpus = corpus.unwrap_or_else(|| PathBuf::from("data").join("calibration.txt"));
     let (base, floor, budget, p99) = preset.knobs();
-    let quantize_tool = resolve_backend_command(BackendId::LlamaQuantize, "llama-quantize")?;
-    let perplexity_tool = resolve_backend_command(BackendId::LlamaPerplexity, "llama-perplexity")?;
+    let quantize_tool = match quantize_override { Some(p) => p, None => resolve_backend_command(BackendId::LlamaQuantize, "llama-quantize")? };
+    let perplexity_tool = match perplexity_override { Some(p) => p, None => resolve_backend_command(BackendId::LlamaPerplexity, "llama-perplexity")? };
+    // A Q8_0/Q6_K source is recompressed (it is also the quality reference); F16/BF16 is quantized.
+    let from_q8 = ojon_backend::recipe_run::source_is_q8(&source);
+    if from_q8 {
+        println!("auto-quant: Q8_0/Q6_K source -> recompress mode (the source is the quality reference)");
+    }
     let imatrix_tool = resolve_backend_command(BackendId::LlamaImatrix, "llama-imatrix")?;
 
     // Known family (same architecture and tensor shapes as a model already measured):
@@ -117,7 +136,7 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
     let library = ojon_backend::quant::recipe_library::library_dir()?;
     let signature = ojon_backend::quant::recipe_library::model_signature(&source).ok();
     // A size target needs its own search: the stored family recipe is for the preset budget.
-    if let (Some(sig), false) = (&signature, force_search || target_bytes.is_some()) {
+    if let (Some(sig), false) = (&signature, force_search || target_bytes.is_some() || from_q8) {
         if let Some(entry) = ojon_backend::quant::recipe_library::lookup(&library, sig, preset.name())? {
             println!("auto-quant: known family {sig} ({}): applying the stored measured recipe, no probe search", preset.name());
             println!("  recipe: {}", plain(&entry.receipt));
@@ -149,8 +168,8 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
         floor,
         budget_kld: budget,
         quantize_tool,
-        imatrix: None,
-        imatrix_tool: Some(imatrix_tool),
+        imatrix_tool: if imatrix_file.is_some() { None } else { Some(imatrix_tool) },
+        imatrix: imatrix_file,
         threads,
         kld: KldSettings { tool: perplexity_tool, corpus, gpu_layers: 99, fit: true, context: 512, chunks, device },
         keep_probes: false,
@@ -158,7 +177,7 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
         resume,
         eval_corpus,
         refine_boundaries: true, target_bytes,
-        from_q8: false,
+        from_q8,
     })?;
     let plan_path = plan.write_plan()?;
     let plan_json = plan.plan_json();
@@ -168,6 +187,23 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
         println!("auto-quant preset: {} ({})", preset.name(), preset.meaning());
+        // What kind of model this is, read from its tensors: the search treats each part separately.
+        use ojon_backend::recipe::TensorClass as T;
+        let has = |c: T| plan.present.contains_key(&c);
+        let kind = if has(T::ExpertGateUp) || has(T::ExpertDown) { "mixture of experts" }
+            else if has(T::Ssm) { "hybrid state-space" } else { "dense" };
+        let mut extras = Vec::new();
+        if has(T::LayerTokenEmbd) { extras.push("per-layer embedding table (lookup, can live in RAM)"); }
+        if has(T::Mtp) { extras.push("MTP draft head"); }
+        if has(T::Router) { extras.push("expert router (pinned high)"); }
+        if has(T::SharedExpert) { extras.push("shared expert"); }
+        let total: u64 = plan.present.values().sum::<u64>().max(1);
+        let mut parts: Vec<_> = plan.present.iter().collect();
+        parts.sort_by(|a, b| b.1.cmp(a.1));
+        let parts: Vec<String> = parts.iter().map(|(c, b)| format!("{} {:.0}%", c.name(), **b as f64 * 100.0 / total as f64)).collect();
+        println!("  model: {kind}{}{} | source {}", if extras.is_empty() { "" } else { " + " }, extras.join(", "),
+            if from_q8 { "Q8_0/Q6_K -> recompress" } else { "F16/BF16 -> quantize" });
+        println!("  parts by size: {}", parts.join(", "));
         println!("  base {base}, floor {floor}, budget +{budget} mean KLD, +{p99} p99 KLD, imatrix auto, GPU fit auto, boundary refinement on");
         println!("  model: {} | classes {} | probes {} | quantizations {}", plain(&plan.job.source), plan.present.len(), plan.probes.len(), plan.probes.len() + 2 + 1);
         if let Some(w) = plan_json.get("corpus_warning").and_then(|v| v.as_str()) {

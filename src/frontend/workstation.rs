@@ -272,6 +272,7 @@ enum Focus {
     OptSuite,
     OptOutput,
     OptImatrix,
+    OptTargetGb,
     OptSensitivity,
     OptPpl,
     OptMinSaving,
@@ -482,6 +483,8 @@ struct Workstation {
     opt_suite: String,
     opt_output: String,
     opt_imatrix: String,
+    /// Optional final size target in GB for the measured search (blank = smallest within the quality budget).
+    opt_target_gb: String,
     opt_sensitivity: String,
     opt_ppl: String,
     opt_min_saving: String,
@@ -705,6 +708,7 @@ impl Workstation {
             opt_suite: String::new(),
             opt_output: initial_opt_output,
             opt_imatrix: String::new(),
+            opt_target_gb: String::new(),
             opt_sensitivity: String::new(),
             opt_ppl: String::new(),
             opt_min_saving: settings.min_saving_percent.to_string(),
@@ -1370,6 +1374,9 @@ impl Workstation {
         if !sensitivity.is_empty() {
             req.tensor_sensitivity = Some(PathBuf::from(sensitivity));
         }
+        req.target_bytes = self.opt_target_gb.trim().parse::<f64>().ok()
+            .filter(|gb| gb.is_finite() && *gb > 0.0)
+            .map(|gb| (gb * 1e9) as u64);
         let imatrix = self.opt_imatrix.trim();
         if !imatrix.is_empty() {
             req.imatrix = Some(PathBuf::from(imatrix));
@@ -2684,6 +2691,7 @@ impl Workstation {
             Focus::OptSuite => &mut self.opt_suite,
             Focus::OptOutput => &mut self.opt_output,
             Focus::OptImatrix => &mut self.opt_imatrix,
+            Focus::OptTargetGb => &mut self.opt_target_gb,
             Focus::OptSensitivity => &mut self.opt_sensitivity,
             Focus::OptPpl => &mut self.opt_ppl,
             Focus::OptMinSaving => &mut self.opt_min_saving,
@@ -2793,6 +2801,7 @@ impl Workstation {
         let opt_suite = &mut self.opt_suite;
         let opt_output = &mut self.opt_output;
         let opt_imatrix = &mut self.opt_imatrix;
+        let opt_target_gb = &mut self.opt_target_gb;
         let opt_sensitivity = &mut self.opt_sensitivity;
         let opt_ppl = &mut self.opt_ppl;
         let opt_min_saving = &mut self.opt_min_saving;
@@ -3901,7 +3910,7 @@ impl Workstation {
                                     "Maximum Quality  —  Highest retention (Q6_K / Q5_K_M spine)",
                                 ]);
                                 let rec_strategy = match *opt_goal {
-                                    1 => "Measured search (preset smallest): q4_k base, floor iq2_s, mean KLD budget +0.02 vs the original",
+                                    1 => "Measured search (preset studio): every part from q8_0 down to iq2_s, kept as low as it goes with mean KLD +0.01 vs the original",
                                     2 => "Measured search (preset balanced): smaller files decode faster; no separate speed preset yet",
                                     3 => "Measured search (preset safest): q6_k base, floor q4_k, mean KLD budget +0.005",
                                     _ => "Measured search (preset balanced): q5_k base, floor iq3_s, mean KLD budget +0.01; known model families reuse their stored recipe",
@@ -3949,6 +3958,10 @@ impl Workstation {
                                             adv.label("Importance matrix from separate calibration (blank = auto-calibrate)");
                                             if adv.text_input(opt_imatrix,"Calibration imatrix path...").clicked(){
                                                 new_focus=Some(Focus::OptImatrix);
+                                            }
+                                            adv.label("Target file size in GB (blank = smallest that stays inside the quality budget)");
+                                            if adv.text_input(opt_target_gb,"e.g. 12.5").clicked(){
+                                                new_focus=Some(Focus::OptTargetGb);
                                             }
                                             adv.label("Adaptive tensor sensitivity scores JSON (optional)");
                                             if adv.text_input(opt_sensitivity,"Tensor sensitivity scores path...").clicked(){
@@ -4973,7 +4986,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn auto_quant_preset(goal: &ojon_backend::optimize_workflow::OptimizeGoal) -> &'static str {
     use ojon_backend::optimize_workflow::OptimizeGoal as G;
     match goal {
-        G::Smallest => "smallest",
+        G::Smallest => "studio",
         G::MaximumQuality => "safest",
         G::Balanced | G::Fastest => "balanced",
     }
@@ -5025,6 +5038,12 @@ fn run_auto_quant_cli(
     cmd.arg("auto-quant").arg(&request.model).arg(&out).args(["--preset", preset]);
     if let Some(device) = request.runtime_device.as_deref().filter(|d| !d.is_empty()) {
         cmd.args(["--device", device]);
+    }
+    if let Some(imatrix) = request.imatrix.as_deref() {
+        cmd.arg("--imatrix").arg(imatrix);
+    }
+    if let Some(bytes) = request.target_bytes {
+        cmd.args(["--target-bytes", &bytes.to_string()]);
     }
     // Quality must be measured: use the user's held-out text, else Ojon's bundled one.
     let bundled = ["data/calibration.txt"].iter().map(PathBuf::from)
