@@ -760,7 +760,8 @@ where
         }
         Some((info, tensors))
     } else {
-        validate_original_precision(inspect_gguf(&plan.source)?.file_type)?;
+        // Re-check at run time: the source must still be what preflight accepted.
+        validate_source_precision(inspect_gguf(&plan.source)?.file_type, plan.from_q8)?;
         None
     };
     let parent = plan
