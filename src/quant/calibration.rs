@@ -78,8 +78,10 @@ pub fn prepare_imatrix(
     if m.tensor_count == 0 {
         return Err(invalid("empty GGUF tensor catalog"));
     }
-    if !matches!(m.file_type, Some(0 | 1 | 32)) {
-        return Err(invalid("importance calibration expects original F32, F16 or BF16 GGUF, not an already quantized model"));
+    // Activations from a Q8_0/Q6_K recompression source are close to the original's;
+    // lower quants would bias the importance matrix.
+    if !matches!(m.file_type, Some(0 | 1 | 32)) && !crate::llama::is_recompress_source(m.file_type) {
+        return Err(invalid("importance calibration expects F32/F16/BF16, or a Q8_0/Q6_K recompression source"));
     }
     let corpus = corpus.canonicalize()?;
     if !corpus.is_file() {
