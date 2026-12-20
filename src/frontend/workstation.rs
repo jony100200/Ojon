@@ -370,7 +370,19 @@ fn execute_uncensor(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogTarget {
+    Source,
+    Backend(Focus),
+    MethodFile(usize),
+    OptimizeOutput,
+    UncensorOutput,
+    ManualOutput,
+    ResultsFolder,
+}
+
 enum WorkerEvent {
+    DialogDone(DialogTarget, Option<PathBuf>),
     Inspected(Result<(GgufSummary, ModelProbe, Option<ModelTopology>), String>),
     HfInspected(Result<(HfFolderInfo, ModelProbe), String>),
     StandaloneProbed(Result<ModelProbe, String>),
@@ -472,6 +484,7 @@ struct Workstation {
     model_paths: Vec<PathBuf>,
     discovery: Discovery,
     event_backlog: bool,
+    dialog_open: bool,
     backends_expanded: bool,
     advanced_opt_expanded: bool,
     advanced_unc_expanded: bool,
@@ -697,6 +710,7 @@ impl Workstation {
             model_paths: Vec::new(),
             discovery: Discovery::default(),
             event_backlog: false,
+            dialog_open: false,
             backends_expanded: false,
             advanced_opt_expanded: false,
             advanced_unc_expanded: false,
@@ -922,13 +936,81 @@ impl Workstation {
         self.recipe_board = ojon_backend::quant::recipe_board::load(results, library.as_deref());
         self.needs_redraw = true;
     }
-    fn choose_results_folder(&mut self) {
-        if let Some(dir) = pick_folder("Folder with your measured results (OJON_PRODUCTION_RESULTS.csv)") {
-            if let Err(e) = ojon_backend::quant::recipe_board::save_results_folder(&dir.to_string_lossy()) {
-                self.status = format!("Cannot save the results folder: {e}");
-            }
-            self.reload_recipes();
+    /// A native dialog waits for the user on its own thread. Its completion
+    /// is not a conversion/job completion and must not reset the busy ledger.
+    fn open_dialog(
+        &mut self,
+        target: DialogTarget,
+        pick: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    ) {
+        if self.dialog_open || self.busy {
+            return;
         }
+        self.dialog_open = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(WorkerEvent::DialogDone(target, pick()));
+        });
+    }
+
+    fn finish_dialog(&mut self, target: DialogTarget, path: Option<PathBuf>) {
+        self.dialog_open = false;
+        let Some(picked) = path else { return; };
+        if self.busy {
+            return;
+        }
+        let value = picked.to_string_lossy().into_owned();
+        match target {
+            DialogTarget::Source => self.set_source(&picked),
+            DialogTarget::Backend(target) => {
+                match target {
+                    Focus::Quantizer => self.quantizer = value,
+                    Focus::Cvector => self.cvector = value,
+                    Focus::SdCli => self.sd_cli = value,
+                    Focus::Runtime => self.runtime = value,
+                    Focus::Converter => self.converter = value,
+                    Focus::EvalServer => self.eval_server = value,
+                    Focus::Benchmark => self.benchmark = value,
+                    _ => return,
+                }
+                self.persist_local_settings(true);
+            }
+            DialogTarget::MethodFile(id) => self.methods.files[id] = value,
+            DialogTarget::OptimizeOutput => {
+                let generated = self.output
+                    == default_output_in(&self.source, self.precision(), &self.opt_output);
+                self.opt_output = value;
+                if generated {
+                    self.output = default_output_in(&self.source, self.precision(), &self.opt_output);
+                }
+                self.persist_local_settings(false);
+            }
+            DialogTarget::UncensorOutput => {
+                self.unc_output = value;
+                self.persist_local_settings(false);
+            }
+            DialogTarget::ManualOutput => {
+                self.output = value;
+                if let Some(parent) = picked.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    self.opt_output = parent.to_string_lossy().into_owned();
+                    self.persist_local_settings(false);
+                }
+                self.last_output = None;
+            }
+            DialogTarget::ResultsFolder => {
+                if let Err(e) = ojon_backend::quant::recipe_board::save_results_folder(&value) {
+                    self.status = format!("Cannot save the results folder: {e}");
+                }
+                self.reload_recipes();
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    fn choose_results_folder(&mut self) {
+        self.open_dialog(DialogTarget::ResultsFolder, || {
+            pick_folder("Folder with your measured results (OJON_PRODUCTION_RESULTS.csv)")
+        });
     }
 
     /// Snapshot model locations on the UI thread, then scan on one worker.
@@ -2332,6 +2414,13 @@ impl Workstation {
             let Ok(message)=self.rx.try_recv()else{break;};
             handled+=1;
             self.needs_redraw = true;
+            let message = match message {
+                WorkerEvent::DialogDone(target, path) => {
+                    self.finish_dialog(target, path);
+                    continue;
+                }
+                other => other,
+            };
             if let WorkerEvent::Log(line) = message {
                 let truncated: String = line
                     .chars()
@@ -2646,8 +2735,8 @@ impl Workstation {
                 WorkerEvent::Bench(Err(e)) => {
                     self.status = format!("GGUF performance benchmark failed: {e}")
                 }
-                WorkerEvent::Log(_) | WorkerEvent::Stage(_) => {
-                    unreachable!("log/stage messages handled above")
+                WorkerEvent::Log(_) | WorkerEvent::Stage(_) | WorkerEvent::DialogDone(..) => {
+                    unreachable!("non-job messages handled above")
                 }
             }
         }
@@ -2664,7 +2753,7 @@ impl Workstation {
         }
     }
     fn edit_focused(&mut self, event: &ui_platform::winit::event::KeyEvent) {
-        if event.state != ElementState::Pressed {
+        if self.dialog_open || event.state != ElementState::Pressed {
             return;
         }
         if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
@@ -2768,7 +2857,7 @@ impl Workstation {
         let mut cmds = CommandBuffer::new();
         let palette = look::palette();
         let mut click_pointer = self.pointer.clone();
-        click_pointer.primary_down = self.click_pulse;
+        click_pointer.primary_down = self.click_pulse && !self.dialog_open;
         self.click_pulse = false;
         // Older views sit in one centred column under the top bar.
         let column = (width - 48.0).clamp(700.0, 1240.0);
@@ -4567,67 +4656,33 @@ impl Workstation {
             self.start_capability_probe();
         }
         if let Some(target) = browse_backend {
-            if let Some(selected) = pick_backend_file() {
-                let path = selected.to_string_lossy().into_owned();
-                match target {
-                    Focus::Quantizer => self.quantizer = path,
-                    Focus::Cvector => self.cvector = path,
-                    Focus::SdCli => self.sd_cli = path,
-                    Focus::Runtime => self.runtime = path,
-                    Focus::Converter => self.converter = path,
-                    Focus::EvalServer => self.eval_server = path,
-                    Focus::Benchmark => self.benchmark = path,
-                    _ => {}
-                }
-                self.persist_local_settings(true);
-                self.needs_redraw = true;
-            }
+            self.open_dialog(DialogTarget::Backend(target), pick_backend_file);
         }
         if let Some(id) = method_file {
             let (title, filter) = methods::file_dialog(id);
-            if let Some(picked) = pick_any_file(title, filter) {
-                self.methods.files[id] = picked.to_string_lossy().into_owned();
-                self.needs_redraw = true;
-            }
+            self.open_dialog(DialogTarget::MethodFile(id), move || pick_any_file(title, filter));
         }
         if browse_model {
-            if let Some(picked) = pick_model_file() {
-                self.set_source(&picked);
-            }
+            self.open_dialog(DialogTarget::Source, pick_model_file);
         }
         if browse_folder {
-            if let Some(picked) = pick_folder("Select HuggingFace model folder or source directory")
-            {
-                self.set_source(&picked);
-            }
+            self.open_dialog(DialogTarget::Source, || {
+                pick_folder("Select HuggingFace model folder or source directory")
+            });
         }
         if browse_opt_out {
-            if let Some(picked) = pick_folder("Select Optimization Output Directory") {
-                self.opt_output = picked.to_string_lossy().into_owned();
-                if auto_generated_output {
-                    self.output = default_output_in(&self.source, self.precision(), &self.opt_output);
-                }
-                self.persist_local_settings(false);
-                self.needs_redraw = true;
-            }
+            self.open_dialog(DialogTarget::OptimizeOutput, || {
+                pick_folder("Select Optimization Output Directory")
+            });
         }
         if browse_unc_out {
-            if let Some(picked) = pick_folder("Select Uncensor Output Directory") {
-                self.unc_output = picked.to_string_lossy().into_owned();
-                self.persist_local_settings(false);
-                self.needs_redraw = true;
-            }
+            self.open_dialog(DialogTarget::UncensorOutput, || {
+                pick_folder("Select Uncensor Output Directory")
+            });
         }
         if browse_manual_out {
-            if let Some(picked) = pick_save_gguf(&self.output) {
-                self.output = picked.to_string_lossy().into_owned();
-                if let Some(parent) = picked.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    self.opt_output = parent.to_string_lossy().into_owned();
-                    self.persist_local_settings(false);
-                }
-                self.last_output = None;
-                self.needs_redraw = true;
-            }
+            let initial = self.output.clone();
+            self.open_dialog(DialogTarget::ManualOutput, move || pick_save_gguf(&initial));
         }
         if let Some(folder) = open_folder_target {
             let _ = open_folder_in_explorer(&folder);
@@ -4897,6 +4952,10 @@ impl ApplicationHandler for DesktopApp {
         };
         match event {
             WindowEvent::CloseRequested => {
+                // Close the native picker first; do not orphan its child process.
+                if self.ui.dialog_open {
+                    return;
+                }
                 self.ui.persist_local_settings(false);
                 loop_.exit();
             }
@@ -4938,6 +4997,9 @@ impl ApplicationHandler for DesktopApp {
                 win.request_redraw();
             }
             WindowEvent::DroppedFile(path) => {
+                if self.ui.dialog_open {
+                    return;
+                }
                 self.ui.set_source(&path);
                 win.request_redraw();
             }
@@ -5241,6 +5303,33 @@ mod tests {
         assert!(!src.exists());
         assert_eq!(PathBuf::from(r["final"]["path"].as_str().unwrap()), expected);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn native_dialog_runs_without_blocking_and_does_not_finish_a_job() {
+        let mut ws = Workstation::new();
+        ws.busy = false;
+        let (release, wait) = mpsc::channel();
+        ws.open_dialog(DialogTarget::Source, move || {
+            wait.recv().unwrap();
+            None
+        });
+        assert!(ws.dialog_open);
+        // A second picker cannot be opened while the original is outstanding.
+        ws.open_dialog(DialogTarget::Source, || panic!("duplicate picker"));
+        ws.busy = true;
+        ws.started_at = Some(Instant::now());
+        release.send(()).unwrap();
+        for _ in 0..100 {
+            ws.poll();
+            if !ws.dialog_open {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!ws.dialog_open);
+        assert!(ws.busy);
+        assert!(ws.started_at.is_some());
     }
 
     #[test]
