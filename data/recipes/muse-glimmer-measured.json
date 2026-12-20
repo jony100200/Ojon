@@ -1,0 +1,14 @@
+{
+ "schema": "ojon.kld_recipe.v1",
+ "base_level": "q6_k",
+ "levels": {
+  "attn_gate": "q3_k",
+  "attn_qk": "iq4_xs",
+  "attn_vo": "iq4_xs",
+  "ffn_down": "iq4_xs",
+  "ffn_gate_up": "iq4_xs",
+  "output": "q4_k",
+  "token_embd": "q4_k"
+ },
+ "note": "Measured by Ojon recipe-run on Muse Glimmer 1.5 30B (dense), 2026-12-19: 49.8% of the Q8_0, mean KLD 0.031 vs Q8_0 on wikitext2. Use for Muse-family / similar dense models."
+}

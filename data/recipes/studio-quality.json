@@ -1,0 +1,22 @@
+{
+ "schema": "ojon.kld_recipe.v1",
+ "base_level": "q6_k",
+ "levels": {
+  "ffn_gate_up": "q5_k",
+  "ffn_down": "q6_k",
+  "expert_gate_up": "q5_k",
+  "expert_down": "q6_k",
+  "shared_expert": "q6_k",
+  "attn_qk": "q6_k",
+  "attn_vo": "q6_k",
+  "attn_gate": "q6_k",
+  "token_embd": "q8_0",
+  "layer_token_embd": "q6_k",
+  "output": "q8_0",
+  "router": "q8_0",
+  "mtp": "q6_k",
+  "ssm": "q6_k",
+  "ple_projection": "q6_k"
+ },
+ "note": "Ojon built-in one-pass recipe 'studio-quality': per-part bits for any dense, MoE or PLE model; parts a model lacks are ignored. Add --corpus FILE --verify-budget X to measure the result."
+}

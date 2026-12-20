@@ -2223,7 +2223,7 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
             // Reuse a measured recipe on another original of the same family, optionally verifying KLD.
             let source = PathBuf::from(next_argument(&mut args, "original F16/BF16 GGUF model")?);
             let output_dir = PathBuf::from(next_argument(&mut args, "output directory")?);
-            let receipt = PathBuf::from(next_argument(&mut args, "recipe-receipt.json or recipe JSON")?);
+            let receipt = resolve_recipe_arg(PathBuf::from(next_argument(&mut args, "recipe JSON, receipt, or a built-in recipe name")?))?;
             let mut imatrix: Option<PathBuf> = None;
             let mut quantize_tool = ojon_backend::discovery::resolve_backend_command(
                 BackendId::LlamaQuantize,
@@ -2537,4 +2537,24 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
         }
         _ => Ok(false),
     }
+}
+
+
+/// A recipe argument is a file path, or the name of a bundled recipe in `data/recipes/<name>.json`
+/// (studio-small, studio-balanced, studio-quality, ...). Adding a recipe is adding a file.
+fn resolve_recipe_arg(arg: PathBuf) -> io::Result<PathBuf> {
+    if arg.is_file() {
+        return Ok(arg);
+    }
+    let name = arg.to_string_lossy().trim_end_matches(".json").to_string();
+    if let Some(dir) = ojon_backend::discovery::bundled_data_dir("recipes") {
+        let file = dir.join(format!("{name}.json"));
+        if file.is_file() {
+            return Ok(file);
+        }
+        let names: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten()
+            .filter_map(|e| e.path().file_stem().map(|s| s.to_string_lossy().into_owned())).collect();
+        return Err(invalid(format!("no recipe file or built-in recipe '{name}'; built-in: {}", names.join(", "))));
+    }
+    Err(invalid(format!("recipe '{}' is not a file and no bundled recipes folder was found", arg.display())))
 }

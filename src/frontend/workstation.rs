@@ -1516,6 +1516,7 @@ impl Workstation {
             methods::MethodRequest::Adaptive { source, output_dir, .. } => ("adaptive_quantization", source.clone(), output_dir.clone()),
             methods::MethodRequest::Pq25 { job, .. } => ("pq25_encode", job.source.clone(), job.output.clone()),
             methods::MethodRequest::PickBest { evidence, .. } => ("hybrid_select", evidence.clone(), evidence.clone()),
+            methods::MethodRequest::Mixed { source, output, .. } => ("mixed_quant", source.clone(), output.clone()),
         };
         let mode = methods::NAMES[self.methods.method.min(methods::NAMES.len() - 1)];
         let job_id = record_job_start(workflow, &source, &output, mode, "Running").unwrap_or_else(|_| "method_job".into());
@@ -3091,6 +3092,7 @@ impl Workstation {
                 methods::RECOMPRESS => ("Recompress an existing GGUF", "Shrink chosen parts of a model that is already quantized (for example a Q8_0 file) without going back to the original. Only the parts you pick are made smaller; every other tensor is copied byte for byte and checked afterwards. Quality is judged against this file, so test the result.", true),
                 methods::ADAPTIVE => ("Adaptive search under an error budget", "Gives each tensor its own precision from measured sensitivity scores, builds several sizes, answers your test questions with each one on the CPU, and keeps the smallest size whose score drops by no more than the budget. Needs the original F16, BF16 or F32 GGUF.", true),
                 methods::PQ25 => ("PQ25 encode of a PLE table range", "Encodes one range of a Qwen4 per-layer embedding table (stored as Q5_0) into the compact PQ25 format with your dictionary files. The CPU encoder is the exact reference; a GPU worker is checked row by row against it. Writes a raw payload for the shard and assembly steps, not a finished model.", true),
+                methods::MIXED => ("Mixed quant (one pass)", "Gives every part of the model its own precision from a recipe (built-in studio recipes, a measured Ojon recipe, or your own file) and builds ONE mixed GGUF in a single quantize pass. Works on BF16/F16 and on Q8_0/Q6_K files. An optional quality check measures it against the source and says pass or fail.", true),
                 _ => ("Pick the best measured file", "Reads a quality evidence file with measured task scores, speed and memory, and picks the smallest file that keeps quality, saves at least the set percentage and keeps the set share of the speed. It only ranks measurements you already have; it runs no model.", false),
             };
             let focused = match new_focus { Some(Focus::Method(i)) => Some(i), _ => None };

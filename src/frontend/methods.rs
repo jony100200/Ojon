@@ -23,8 +23,32 @@ pub const RECOMPRESS: usize = 1;
 pub const ADAPTIVE: usize = 2;
 pub const PQ25: usize = 3;
 pub const PICK_BEST: usize = 4;
+pub const MIXED: usize = 5;
 /// The method tabs on the Quantize screen, in order.
-pub const NAMES: [&str; 5] = ["Guided", "Recompress a GGUF", "Adaptive (error budget)", "PQ25 table encode", "Pick best measured"];
+pub const NAMES: [&str; 6] = ["Guided", "Recompress a GGUF", "Adaptive (error budget)", "PQ25 table encode", "Pick best measured", "Mixed quant (one pass)"];
+
+/// One-pass recipes: every JSON file in data/recipes (studio-balanced first), then "a recipe file I choose".
+/// A new recipe (for example a measured one saved from a search) is just a new file there.
+const CHOOSE_FILE: &str = "My file...";
+fn recipe_names() -> &'static [&'static str] {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut names: Vec<String> = ojon_backend::discovery::bundled_data_dir("recipes")
+            .and_then(|d| std::fs::read_dir(d).ok())
+            .into_iter().flatten().flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .collect();
+        names.sort_by_key(|n| (n != "studio-balanced", !n.starts_with("studio-"), n.clone()));
+        let mut out: Vec<&'static str> = names.into_iter().map(|n| &*Box::leak(n.into_boxed_str())).collect();
+        out.push(CHOOSE_FILE);
+        out
+    })
+}
+const CHECKS: [(&str, Option<u32>); 3] = [("Quick quality check (12 chunks)", Some(12)), ("Full quality check (24 chunks)", Some(24)), ("No quality check", None)];
+/// Mean KLD vs the source allowed for a pass in the one-pass quality check.
+const MIXED_PASS_KLD: f64 = 0.03;
 
 const SCOPES: [(&str, &str); 5] = [
     ("Experts", "experts"),
@@ -48,6 +72,8 @@ pub const C_TARGET: usize = 1;
 pub const C_BUDGET: usize = 2;
 pub const C_LOSS: usize = 3;
 pub const C_ENCODER: usize = 4;
+pub const C_RECIPE: usize = 5;
+pub const C_CHECK: usize = 6;
 // File ids.
 pub const F_SCORES: usize = 0;
 pub const F_SUITE: usize = 1;
@@ -57,7 +83,9 @@ pub const F_RESIDUAL_BOOK: usize = 4;
 pub const F_GRAM: usize = 5;
 pub const F_WORKER: usize = 6;
 pub const F_EVIDENCE: usize = 7;
-const N_FILES: usize = 8;
+pub const F_RECIPE: usize = 8;
+pub const F_CORPUS: usize = 9;
+const N_FILES: usize = 10;
 // Text ids.
 pub const T_HEAD: usize = 0;
 pub const T_START: usize = 1;
@@ -75,6 +103,8 @@ pub fn file_dialog(id: usize) -> (&'static str, &'static str) {
         F_IMATRIX => ("Select an importance matrix", "Importance matrix (*.gguf;*.dat;*.imatrix)|*.gguf;*.dat;*.imatrix|All Files (*.*)|*.*"),
         F_WORKER => ("Select the PQ25 GPU worker program", "Programs (*.exe)|*.exe|All Files (*.*)|*.*"),
         F_EVIDENCE => ("Select quality evidence (JSON)", "Evidence (*.json)|*.json|All Files (*.*)|*.*"),
+        F_RECIPE => ("Select a recipe (JSON)", "Recipe (*.json)|*.json|All Files (*.*)|*.*"),
+        F_CORPUS => ("Select the text used for the quality check", "Text (*.txt;*.raw)|*.txt;*.raw|All Files (*.*)|*.*"),
         _ => ("Select a PQ25 dictionary file", "All Files (*.*)|*.*"),
     }
 }
@@ -104,11 +134,12 @@ pub enum MethodRequest {
     },
     Pq25 { job: PleEncodeJob, start: u64, base_book: PathBuf, residual_book: PathBuf, gram: PathBuf },
     PickBest { evidence: PathBuf, baseline_bytes: u64, min_saving: f64, speed_ratio: f64 },
+    Mixed { source: PathBuf, recipe: PathBuf, recipe_name: String, output: PathBuf, quantizer: PathBuf, imatrix: Option<PathBuf>, corpus: Option<PathBuf>, chunks: Option<u32> },
 }
 
 pub struct Methods {
     pub method: usize,
-    pub choices: [usize; 5],
+    pub choices: [usize; 7],
     pub files: [String; N_FILES],
     pub texts: [String; N_TEXTS],
     pub planned: Option<(MethodRequest, Value)>,
@@ -121,7 +152,7 @@ impl Default for Methods {
     fn default() -> Self {
         Self {
             method: GUIDED,
-            choices: [0, 1, 0, 1, 0],
+            choices: [0, 1, 0, 1, 0, 0, 0],
             files: Default::default(),
             texts: ["0".into(), "0".into(), "32768".into(), String::new(), "5".into(), "0.85".into()],
             planned: None,
@@ -250,6 +281,33 @@ impl Methods {
                     speed_ratio: number(&self.texts[T_SPEED], "Speed ratio")?,
                 })
             }
+            MIXED => {
+                let recipes = recipe_names();
+                let pick = self.choices[C_RECIPE].min(recipes.len() - 1);
+                let (recipe, recipe_name) = if recipes[pick] == CHOOSE_FILE {
+                    let f = need(F_RECIPE, "a recipe file")?;
+                    let name = stem(&f);
+                    (f, name)
+                } else {
+                    let dir = ojon_backend::discovery::bundled_data_dir("recipes").ok_or("The built-in recipes folder (data/recipes) is missing")?;
+                    (dir.join(format!("{}.json", recipes[pick])), recipes[pick].to_string())
+                };
+                let chunks = CHECKS[self.choices[C_CHECK].min(CHECKS.len() - 1)].1;
+                let corpus = (!self.files[F_CORPUS].trim().is_empty()).then(|| file(F_CORPUS));
+                if chunks.is_some() && corpus.is_none() {
+                    return Err("Choose the text for the quality check, or pick No quality check".into());
+                }
+                Ok(MethodRequest::Mixed {
+                    output: folder.join(format!("{}-Ojon-{recipe_name}.gguf", stem(&source))),
+                    source,
+                    recipe,
+                    recipe_name,
+                    quantizer: PathBuf::from(ctx.quantizer.trim()),
+                    imatrix: (!self.files[F_IMATRIX].trim().is_empty()).then(|| file(F_IMATRIX)),
+                    corpus,
+                    chunks,
+                })
+            }
             _ => Err("The guided method uses the main Quantize flow".into()),
         }
     }
@@ -291,6 +349,19 @@ impl Methods {
                     _ => text(T_BASELINE, "Baseline bytes"),
                 });
                 rows.extend([text(T_SAVING, "Min. saving %"), text(T_SPEED, "Min. speed ratio")]);
+                rows
+            }
+            MIXED => {
+                let recipes = recipe_names();
+                let mut rows = vec![choice(C_RECIPE, "Recipe", recipes.to_vec())];
+                if recipes[self.choices[C_RECIPE].min(recipes.len() - 1)] == CHOOSE_FILE {
+                    rows.push(file(F_RECIPE, "Recipe file", "Choose a recipe JSON (a measured Ojon receipt also works)"));
+                }
+                rows.push(file(F_IMATRIX, "Importance matrix", "None (optional; improves the low-bit parts)"));
+                rows.push(choice(C_CHECK, "Quality check", CHECKS.iter().map(|c| c.0).collect()));
+                if self.choices[C_CHECK] != CHECKS.len() - 1 {
+                    rows.push(file(F_CORPUS, "Check text", "Choose a text file (e.g. wikitext) for the quality check"));
+                }
                 rows
             }
             _ => Vec::new(),
@@ -443,6 +514,29 @@ pub fn plan(req: &MethodRequest) -> io::Result<Value> {
                     format!("Encoder: {}; every GPU row is compared with the CPU reference", backend_name(job.gpu.as_ref().map(|g| g.0))),
                     "Not a finished model: feed the payload to the shard and assembly steps".to_string()]}))
         }
+        MethodRequest::Mixed { source, recipe, recipe_name, output, imatrix, chunks, .. } => {
+            let info = ojon_backend::inspect_gguf(source)?;
+            let recompress = ojon_backend::llama::is_recompress_source(info.file_type);
+            ojon_backend::llama::validate_source_precision(info.file_type, recompress)?;
+            let doc: Value = serde_json::from_slice(&std::fs::read(recipe)?).map_err(|e| io::Error::other(format!("recipe {}: {e}", plain(recipe))))?;
+            let (base, levels) = ojon_backend::recipe_run::levels_from_receipt(&doc)?;
+            let parent = output.parent().unwrap_or(Path::new("."));
+            let free = free_bytes(source, parent);
+            let need = info.file_bytes / 2;
+            let blocker = if output.exists() {
+                Some(format!("{} already exists; move or rename it first", plain(output)))
+            } else if !free.is_some_and(|f| f >= need) {
+                Some(format!("Not enough free space next to the output (needs about {})", gib(need)))
+            } else { None };
+            let parts: Vec<String> = levels.iter().map(|(c, l)| format!("{} {l}", c.name())).collect();
+            Ok(json!({"method":"mixed","run_ready":blocker.is_none(),"blocker":blocker,
+                "summary":[format!("Output: {}", plain(output)),
+                    format!("Recipe {recipe_name}: {} (anything else at {base})", parts.join(", ")),
+                    format!("{} -> one quantize pass{}", if recompress { "Q8_0/Q6_K source, recompressed" } else { "full-precision source, quantized" },
+                        if imatrix.is_some() { " with the importance matrix" } else { "" }),
+                    match chunks { Some(n) => format!("Then a quality check: mean KLD vs the source over {n} chunks, pass at <= {MIXED_PASS_KLD}"),
+                        None => "No quality check: test the file before you rely on it".to_string() }]}))
+        }
         MethodRequest::PickBest { evidence, baseline_bytes, min_saving, speed_ratio } => {
             let report = ojon_backend::quality::parse_quality_report(evidence)?;
             let value = ojon_backend::quality::recommend_balanced_hybrid(&report, *baseline_bytes, *min_saving, *speed_ratio)?;
@@ -512,6 +606,34 @@ pub fn run(req: &MethodRequest, log: &mut dyn FnMut(&str)) -> io::Result<Value> 
                     "Raw payload only: assemble shards into a GGUF before use".to_string()]}))
         }
         MethodRequest::PickBest { .. } => plan(req),
+        MethodRequest::Mixed { source, recipe, recipe_name, output, quantizer, imatrix, corpus, chunks } => {
+            let work = output.with_extension("ojon-work");
+            std::fs::create_dir_all(&work)?;
+            let settings = match (corpus, chunks) {
+                (Some(corpus), Some(chunks)) => Some(ojon_backend::kld::KldSettings {
+                    tool: ojon_backend::discovery::resolve_backend_command(BackendId::LlamaPerplexity, "llama-perplexity")?,
+                    corpus: corpus.clone(), gpu_layers: 99, fit: true, context: 512, chunks: *chunks, device: None,
+                }),
+                _ => None,
+            };
+            let started = std::time::Instant::now();
+            let receipt = ojon_backend::recipe_run::apply_recipe(source, &work, recipe, quantizer, imatrix.as_deref(), threads(),
+                settings.as_ref().map(|s| (s, MIXED_PASS_KLD)), |line| log(line))?;
+            let doc: Value = serde_json::from_slice(&std::fs::read(&receipt)?).map_err(io::Error::other)?;
+            let built = PathBuf::from(doc["output"].as_str().unwrap_or_default());
+            std::fs::rename(&built, output)?;
+            let _ = std::fs::remove_file(work.join("reference.logits"));
+            let bytes = doc["output_bytes"].as_u64().unwrap_or(0);
+            let src_bytes = doc["source_bytes"].as_u64().unwrap_or(0);
+            let kld = doc["verification"]["kld"]["mean"].as_f64();
+            let pass = doc["verification"]["measured_within_budget"].as_bool();
+            Ok(json!({"accepted": pass.unwrap_or(true), "output": output, "output_bytes": bytes, "receipt": receipt,
+                "headline": match pass { Some(true) => "Mixed quant done: quality check passed", Some(false) => "Mixed quant done: quality check FAILED (try a bigger recipe)", None => "Mixed quant done (not quality-checked)" },
+                "summary":[format!("Output: {}", plain(output)),
+                    format!("Size: {} (source {}, {:.0}%)", gib(bytes), gib(src_bytes), bytes as f64 * 100.0 / src_bytes.max(1) as f64),
+                    match kld { Some(k) => format!("Quality: mean KLD {k:.4} vs the source (pass <= {MIXED_PASS_KLD})"), None => "Quality: not measured".into() },
+                    format!("Recipe {recipe_name}; built in {:.0} min; receipt {}", started.elapsed().as_secs_f64() / 60.0, plain(&receipt))]}))
+        }
     }
 }
 

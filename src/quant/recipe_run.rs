@@ -24,7 +24,7 @@ use std::str::FromStr;
 use std::time::Instant;
 
 use crate::gguf::{inspect_gguf, inspect_gguf_tensors, inspect_sharded_gguf, GgufTensor};
-use crate::llama::{prepare_gguf, quantize_gguf_with_log, Precision};
+use crate::llama::{quantize_gguf_with_log, Precision};
 use crate::quant::kld::{measure_kld, save_reference_logits, KldSettings, KldStats};
 use crate::quant::recipe::{
     adopt_boundary, boundary_blocks, class_elements, ladder_index, probe_matrix, recipe_json, render_boundary_lines,
@@ -1181,9 +1181,9 @@ where
     let (base, levels) = levels_from_receipt(&doc)?;
     let source = source.canonicalize()?;
     let info = inspect_gguf(&source)?;
-    if !matches!(info.file_type, Some(0 | 1 | 32)) {
-        return Err(invalid("recipe-apply requires an original F32/F16/BF16 GGUF"));
-    }
+    // F16/BF16 is quantized; a Q8_0/Q6_K source is recompressed (one pass either way).
+    let recompress = crate::llama::is_recompress_source(info.file_type);
+    crate::llama::validate_source_precision(info.file_type, recompress)?;
     if !output_dir.is_dir() {
         return Err(invalid("output directory must exist"));
     }
@@ -1224,7 +1224,7 @@ where
     fs::write(&tt_path, format!("{prefix}{}", render_full(&applied)))?;
     log(&format!("[ojon] applying recipe (base {base}) to {}", plain(&source)));
     let started = Instant::now();
-    let mut q = prepare_gguf(&source, &out_path, quantize_tool, main_precision_for(base)?, threads)?.with_tensor_type_file(&tt_path)?;
+    let mut q = crate::llama::prepare_gguf_source(&source, &out_path, quantize_tool, main_precision_for(base)?, threads, recompress)?.with_tensor_type_file(&tt_path)?;
     let slab = crate::resource::current_gguf_slab_mib();
     q = q.with_max_buffer_mib(slab)?;
     log(&format!("[ojon] adaptive CPU quantisation slab: {slab} MiB (the actual process may use more memory)"));

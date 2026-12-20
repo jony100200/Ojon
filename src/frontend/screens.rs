@@ -408,11 +408,13 @@ fn compare_card(p: &mut Paint, left: f32, y: f32, width: f32, v: &CompareView, t
 /// The method tabs above every Quantize page. Returns the tab clicked, if any.
 fn method_tabs(p: &mut Paint, left: f32, y: f32, width: f32, current: usize, busy: bool) -> (f32, Option<usize>) {
     let mut picked = None;
-    let mut x = left;
+    let (mut x, mut y) = (left, y);
     for (i, name) in super::methods::NAMES.iter().enumerate() {
         let w = (measure_text(name, 13.0, i == current) + 28.0).round();
-        if x + w > left + width {
-            break;
+        // Wrap to a new row instead of dropping tabs that do not fit.
+        if x + w > left + width && x > left {
+            x = left;
+            y += 40.0;
         }
         let chip = Rect::from_min_size(Vec2::new(x, y), Vec2::new(w, 32.0));
         let on = i == current;
