@@ -383,6 +383,7 @@ enum DialogTarget {
 
 enum WorkerEvent {
     DialogDone(DialogTarget, Option<PathBuf>),
+    RuntimeDevices(Vec<RuntimeGpuDevice>),
     Inspected(Result<(GgufSummary, ModelProbe, Option<ModelTopology>), String>),
     HfInspected(Result<(HfFolderInfo, ModelProbe), String>),
     StandaloneProbed(Result<ModelProbe, String>),
@@ -491,6 +492,7 @@ struct Workstation {
     history_expanded: bool,
     backend_capabilities: Option<serde_json::Value>,
     detected_gpus: Vec<RuntimeGpuDevice>,
+    gpu_discovery_running: bool,
     opt_baseline: String,
     opt_candidate: String,
     opt_suite: String,
@@ -683,7 +685,7 @@ impl Workstation {
                 .unwrap_or_default()
         });
         let output = default_output_in(&source, Precision::default(), &initial_opt_output);
-        let detected_gpus = discover_runtime_gpu_devices();
+        let detected_gpus = Vec::new();
         let job_history = load_job_history().unwrap_or_default();
         let setup_view = !backends.iter().any(|b| b.installed());
         look::set_light(load_light_theme());
@@ -717,6 +719,7 @@ impl Workstation {
             history_expanded: false,
             backend_capabilities:None,
             detected_gpus,
+            gpu_discovery_running: false,
             opt_baseline: String::new(),
             opt_candidate: String::new(),
             opt_suite: String::new(),
@@ -928,6 +931,18 @@ impl Workstation {
         self.needs_redraw = true;
     }
 
+    // Driver/runtime probes must never delay drawing or handling input.
+    fn start_gpu_discovery(&mut self) {
+        if self.gpu_discovery_running {
+            return;
+        }
+        self.gpu_discovery_running = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(WorkerEvent::RuntimeDevices(discover_runtime_gpu_devices()));
+        });
+    }
+
     /// Read the measured-results ledger and the stored family recipes (small files, UI thread).
     fn reload_recipes(&mut self) {
         let library = ojon_backend::quant::recipe_library::library_dir().ok();
@@ -1078,6 +1093,7 @@ impl Workstation {
         let installed = self.backends.iter().filter(|b| b.installed()).count();
         self.status = format!("{installed} known backend executable(s) detected. Discovery alone does not confirm compatibility.");
         self.needs_redraw = true;
+        self.start_gpu_discovery();
     }
 
     /// Respect the executable paths currently shown in Kathamo. Saved
@@ -2419,6 +2435,11 @@ impl Workstation {
                     self.finish_dialog(target, path);
                     continue;
                 }
+                WorkerEvent::RuntimeDevices(devices) => {
+                    self.detected_gpus = devices;
+                    self.gpu_discovery_running = false;
+                    continue;
+                }
                 other => other,
             };
             if let WorkerEvent::Log(line) = message {
@@ -2478,9 +2499,6 @@ impl Workstation {
                     self.hf_folder = None;
                     self.probe = Some(probe);
                     self.current_stage = "Model inspected".into();
-                    if self.detected_gpus.is_empty() {
-                        self.detected_gpus = discover_runtime_gpu_devices();
-                    }
                 }
                 WorkerEvent::HfInspected(Ok((info, probe))) => {
                     self.status = format!("HF model folder: {} weight files; likely category {} ({}). No weights loaded.",
@@ -2586,9 +2604,9 @@ impl Workstation {
                             .count()
                     });
                     self.backend_capabilities = Some(value);
-                    self.detected_gpus = discover_runtime_gpu_devices();
+                    self.start_gpu_discovery();
                     self.current_stage = "Capabilities probed".into();
-                    self.status=format!("Parsed {verified} executable capability outputs; {} discrete GPU(s) ready.", self.detected_gpus.len());
+                    self.status=format!("Parsed {verified} executable capability outputs; refreshing hardware discovery.");
                 }
                 WorkerEvent::OptimizerPlan(request, Ok(value)) => {
                     let route = value["route"].as_str().unwrap_or("unknown");
@@ -2735,7 +2753,7 @@ impl Workstation {
                 WorkerEvent::Bench(Err(e)) => {
                     self.status = format!("GGUF performance benchmark failed: {e}")
                 }
-                WorkerEvent::Log(_) | WorkerEvent::Stage(_) | WorkerEvent::DialogDone(..) => {
+                WorkerEvent::Log(_) | WorkerEvent::Stage(_) | WorkerEvent::DialogDone(..) | WorkerEvent::RuntimeDevices(_) => {
                     unreachable!("non-job messages handled above")
                 }
             }
@@ -4934,6 +4952,7 @@ impl ApplicationHandler for DesktopApp {
                 }
                 self.ui.brand_tex_id = Some(1);
                 self.window = Some(win.clone());
+                self.ui.start_gpu_discovery();
                 if !self.ui.source.is_empty() {
                     self.ui.start_inspect();
                 }
@@ -5303,6 +5322,20 @@ mod tests {
         assert!(!src.exists());
         assert_eq!(PathBuf::from(r["final"]["path"].as_str().unwrap()), expected);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gpu_discovery_completion_does_not_finish_a_job() {
+        let mut ui = Workstation::new();
+        assert!(ui.detected_gpus.is_empty());
+        ui.busy = true;
+        ui.started_at = Some(Instant::now());
+        ui.gpu_discovery_running = true;
+        ui.tx.send(WorkerEvent::RuntimeDevices(Vec::new())).unwrap();
+        ui.poll();
+        assert!(!ui.gpu_discovery_running);
+        assert!(ui.busy);
+        assert!(ui.started_at.is_some());
     }
 
     #[test]

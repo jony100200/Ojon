@@ -436,7 +436,14 @@ pub fn discover_runtime_gpu_devices() -> Vec<RuntimeGpuDevice> {
         if !out.is_empty() && !path.to_string_lossy().to_ascii_lowercase().contains("sycl") {
             continue; // devices already listed; only a SYCL build adds new ones
         }
-        if let Ok(output) = Command::new(&path).arg("--list-devices").output() {
+        let mut command = Command::new(&path);
+        command.arg("--list-devices");
+        // A stale executable or mismatched driver must not hang device selection.
+        if let Ok(output) = crate::jobs::capture_with_timeout(
+            &mut command,
+            256 * 1024,
+            std::time::Duration::from_secs(5),
+        ) {
             if output.status.success() {
                 if let Ok(text) = String::from_utf8(output.stdout) {
                     let source = format!(
