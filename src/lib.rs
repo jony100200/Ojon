@@ -178,7 +178,7 @@ pub use resource::{
     assess_resources, discover_runtime_gpu_devices, is_integrated_gpu_name,
     resolve_auto_runtime_device, resource_plan, ResourceAssessment, ResourceMode, RuntimeGpuDevice,
 };
-pub use settings::{load_settings, save_settings, settings_path, LocalSettings};
+pub use settings::{find_heldout_corpus, load_settings, save_settings, settings_path, user_corpora_dir, LocalSettings};
 pub use smoke::{smoke_gguf, smoke_gguf_capture, SmokeCapture};
 pub use sweep::{execute_sweep, parse_precisions, prepare_sweep, SweepPlan};
 pub use task_eval::{

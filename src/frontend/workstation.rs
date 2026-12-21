@@ -5134,8 +5134,13 @@ fn run_auto_quant_cli(
         // llama-perplexity needs at least ~2 x ctx tokens per chunk; the 5 KB starter
         // text is too short and fails, so it only counts when it is a real held-out set.
         .find(|p| std::fs::metadata(p).is_ok_and(|m| m.len() >= 64 * 1024));
-    if let Some(corpus) = request.ppl_corpus.clone().or(bundled) {
-        cmd.arg("--eval-corpus").arg(corpus);
+    match request.ppl_corpus.clone().or(bundled).or_else(ojon_backend::find_heldout_corpus) {
+        Some(corpus) => { cmd.arg("--eval-corpus").arg(corpus); }
+        None => {
+            let dir = ojon_backend::user_corpora_dir().map(|d| d.display().to_string()).unwrap_or_else(|| "the Ojon settings folder/corpora".into());
+            return Err(format!("Ojon needs a held-out text (64 KB or more) to measure quality before it can quantize or recompress. \
+                Pick one under Settings → held-out text, or put one (for example wikitext-2 test) in {dir}"));
+        }
     }
     cmd.args(["--resume", "--confirm"]).stdout(Stdio::piped()).stderr(Stdio::piped());
     log(&format!("[ojon-gui] auto-quant {} -> {} (preset {preset})", request.model.display(), out.display()));

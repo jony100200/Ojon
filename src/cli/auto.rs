@@ -120,7 +120,12 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
     }
     // Default corpus: the bundled calibration text. It is small; the plan says so
     // and points at corpus-build, because calibration text is the biggest lever.
-    let corpus = corpus.unwrap_or_else(|| PathBuf::from("data").join("calibration.txt"));
+    // Default calibration text: the bundled data/calibration.txt found next to the program (not the current folder;
+    // owner 12-21: recompress from the desktop app failed because the app starts Ojon from another folder),
+    // else a calibration*.txt in the user corpora folder.
+    let corpus = corpus.or_else(bundled_calibration).unwrap_or_else(|| PathBuf::from("data").join("calibration.txt"));
+    // Held-out text: explicit flag, else the user's corpora folder (owner 12-21: the desktop recompress failed without one).
+    let eval_corpus = eval_corpus.or_else(ojon_backend::find_heldout_corpus);
     let (base, floor, budget, p99) = preset.knobs();
     let quantize_tool = match quantize_override { Some(p) => p, None => resolve_backend_command(BackendId::LlamaQuantize, "llama-quantize")? };
     let perplexity_tool = match perplexity_override { Some(p) => p, None => resolve_backend_command(BackendId::LlamaPerplexity, "llama-perplexity")? };
@@ -264,4 +269,24 @@ mod tests {
         assert_eq!(Preset::parse("balanced").unwrap(), Preset::Balanced);
         assert!(Preset::parse("fastest").is_err());
     }
+}
+
+/// `data/calibration.txt` next to the executable (installed layout) or two levels up (cargo target/release), then the
+/// current folder, then `calibration*.txt` in the user corpora folder.
+fn bundled_calibration() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf()));
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Some(d) = &exe_dir {
+        cands.push(d.join("data").join("calibration.txt"));
+        if let Some(up) = d.parent().and_then(|p| p.parent()) { cands.push(up.join("data").join("calibration.txt")); }
+    }
+    cands.push(PathBuf::from("data").join("calibration.txt"));
+    if let Some(d) = std::env::var_os("OJON_DATA_DIR") { cands.push(PathBuf::from(d).join("calibration.txt")); }
+    cands.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data").join("calibration.txt"));   // dev builds with an outside target dir
+    if let Some(found) = cands.into_iter().find(|p| p.is_file()) { return Some(found); }
+    let dir = ojon_backend::user_corpora_dir()?;
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("calibration")) && p.is_file()).collect();
+    v.sort();
+    v.into_iter().next()
 }

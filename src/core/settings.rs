@@ -434,6 +434,23 @@ pub fn settings_path() -> io::Result<PathBuf> {
     };
     Ok(path)
 }
+/// Per-user folder for quality-measurement texts: `<settings dir>/corpora` (e.g. ~/.config/ojon/corpora, %APPDATA%\Ojon\corpora).
+/// Ojon ships no large text of its own; drop any held-out `.txt`/`.raw` (>= 64 KiB, e.g. wikitext-2 test) here.
+pub fn user_corpora_dir() -> Option<PathBuf> {
+    settings_path().ok().and_then(|p| p.parent().map(|d| d.join("corpora")))
+}
+
+/// First held-out text in the user corpora folder that is big enough for llama-perplexity (>= 64 KiB), by name.
+pub fn find_heldout_corpus() -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = fs::read_dir(user_corpora_dir()?).ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("txt" | "raw")))
+        .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() >= 64 * 1024))
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
 pub fn load_settings() -> io::Result<LocalSettings> {
     load_from_path(&settings_path()?)
 }
