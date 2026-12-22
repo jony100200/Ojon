@@ -338,7 +338,15 @@ pub fn prepare_compressed_edit_with_recipe(
             .get("b")
             .and_then(Value::as_array)
             .ok_or_else(|| invalid("LoRA B must be output x rank array"))?;
-        let r = a.len();
+        let a_rows = a.len();
+        let b_rows = b.len();
+        let (a, b, r) = if a_rows == 1 && b_rows == 1 {
+            let ainner = a[0].as_array().ok_or_else(|| invalid("LoRA A row missing"))?;
+            let binner = b[0].as_array().ok_or_else(|| invalid("LoRA B row missing"))?;
+            (ainner.clone(), binner.clone(), 1usize)
+        } else {
+            (a.clone(), b.clone(), a_rows)
+        };
         if r == 0 || r > MAX_RANK {
             return Err(invalid("rank must be 1..64"));
         }
@@ -376,11 +384,11 @@ pub fn prepare_compressed_edit_with_recipe(
         }
         let mut a_values = Vec::with_capacity(r * cols);
         for row in a {
-            a_values.extend(numbers(row, "LoRA A row", cols)?);
+            a_values.extend(numbers(&row, "LoRA A row", cols)?);
         }
         let mut b_values = Vec::with_capacity(rows * r);
         for row in b {
-            for x in numbers(row, "LoRA B row", r)? {
+            for x in numbers(&row, "LoRA B row", r)? {
                 let scaled = x as f64 * strength;
                 if !scaled.is_finite() || scaled.abs() > f32::MAX as f64 {
                     return Err(invalid("scaled LoRA B exceeds f32 limits"));
