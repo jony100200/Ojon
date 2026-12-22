@@ -2,8 +2,13 @@
 
 use crate::cli::common::{invalid, next_argument};
 use ojon_backend::quant::w4a8::convert::{
-    adaptive, audit_precision, describe_plan_with_refinement, run_with_options_cancellable,
+    adaptive, audit_precision, describe_plan_with_refinement, run_with_calibration_cancellable,
+    run_with_options_cancellable, Calibration,
 };
+use ojon_backend::quant::w4a8::ldlq::{
+    allocate_fitq_precision, compare_checkpoint_gptaq, AllocationBudget, UntracedPolicy,
+};
+use ojon_backend::quant::w4a8::output_calibration::read_trace;
 use ojon_backend::quant::w4a8::{
     h3_default_layers, wan_default_layers, Bits, PrecisionMap, Request,
 };
@@ -11,9 +16,202 @@ use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 
-const HELP: &str = "w4a8-plan|w4a8-run <source.safetensors> <output.safetensors> [--bits 4|6] [--profile h3|wan] [--layers glob,glob] [--threads N] [--precision-map FILE.json] [--refine-grid] [--resume] [--confirm]";
+const HELP: &str = "w4a8-plan|w4a8-run <source.safetensors> <output.safetensors> [--bits 4|6] [--profile h3|wan] [--layers glob,glob] [--threads N] [--precision-map FILE.json] [--trace FILE.json] [--clean-trace FILE.json] [--damp F] [--gptaq-alpha F] [--gptaq-max-rel-shift F] [--allow-trace-source-mismatch] [--refine-grid] [--resume] [--confirm]";
 
 pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<bool> {
+    if cmd == "w4a8-ldlq-compare" {
+        let source = PathBuf::from(next_argument(&mut args, "source safetensors")?);
+        let trace_path = PathBuf::from(next_argument(&mut args, "activation trace JSON")?);
+        let mut bits = Bits::Four;
+        let mut damp = 0.01f64;
+        let mut max_rows = 256usize;
+        let mut clean_trace_path: Option<PathBuf> = None;
+        let mut gptaq_alpha = 1.0f64;
+        let mut gptaq_max_rel_shift: Option<f64> = None;
+        let mut strict_hash = true;
+        while let Some(arg) = args.next() {
+            match arg.to_string_lossy().as_ref() {
+                "--bits" => {
+                    bits = match text(&mut args, "bits (4|6)")?.as_str() {
+                        "4" => Bits::Four,
+                        "6" => Bits::Six,
+                        _ => return Err(invalid("expected --bits 4 or 6")),
+                    };
+                }
+                "--damp" => {
+                    damp = text(&mut args, "damp")?
+                        .parse()
+                        .map_err(|_| invalid("invalid --damp float"))?;
+                }
+                "--max-rows" => {
+                    max_rows = text(&mut args, "max rows")?
+                        .parse()
+                        .map_err(|_| invalid("invalid --max-rows integer"))?;
+                }
+                "--clean-trace" => {
+                    clean_trace_path = Some(PathBuf::from(next_argument(&mut args, "clean trace JSON")?));
+                }
+                "--gptaq-alpha" => {
+                    gptaq_alpha = text(&mut args, "gptaq alpha")?
+                        .parse()
+                        .map_err(|_| invalid("invalid --gptaq-alpha float"))?;
+                }
+                "--gptaq-max-rel-shift" => {
+                    gptaq_max_rel_shift = Some(
+                        text(&mut args, "gptaq max rel shift")?
+                            .parse()
+                            .map_err(|_| invalid("invalid --gptaq-max-rel-shift float"))?,
+                    );
+                }
+                "--allow-trace-source-mismatch" => strict_hash = false,
+                other => return Err(invalid(format!("unexpected option `{other}`"))),
+            }
+        }
+        let trace = read_trace(&trace_path)?;
+        let clean_trace = clean_trace_path.as_deref().map(read_trace).transpose()?;
+        let report = compare_checkpoint_gptaq(
+            &source,
+            &trace,
+            clean_trace.as_ref(),
+            bits,
+            damp,
+            gptaq_alpha,
+            gptaq_max_rel_shift,
+            max_rows,
+            strict_hash,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(true);
+    }
+    if cmd == "w4a8-fitq-allocate" {
+        let source = PathBuf::from(next_argument(&mut args, "source safetensors")?);
+        let trace_path = PathBuf::from(next_argument(&mut args, "activation trace JSON")?);
+        let mut out_map: Option<PathBuf> = None;
+        let mut clean_trace_path: Option<PathBuf> = None;
+        let mut profile = String::from("h3");
+        let mut explicit_layers: Option<Vec<String>> = None;
+        let mut target_bpw: Option<f64> = None;
+        let mut target_bytes: Option<u64> = None;
+        let mut max_l2: Option<f64> = None;
+        let mut untraced = UntracedPolicy::Source;
+        let mut damp = 0.01f64;
+        let mut gptaq_alpha = 1.0f64;
+        let mut gptaq_max_rel_shift: Option<f64> = None;
+        let mut max_rows = 256usize;
+        let mut threads = default_threads();
+        let mut strict_hash = true;
+        while let Some(arg) = args.next() {
+            match arg.to_string_lossy().as_ref() {
+                "--out-map" => {
+                    out_map = Some(PathBuf::from(next_argument(&mut args, "output precision map JSON")?));
+                }
+                "--clean-trace" => {
+                    clean_trace_path = Some(PathBuf::from(next_argument(&mut args, "clean trace JSON")?));
+                }
+                "--profile" => profile = text(&mut args, "h3 or wan")?,
+                "--layers" => {
+                    explicit_layers = Some(
+                        text(&mut args, "comma-separated layer globs")?
+                            .split(',')
+                            .map(|s| s.trim().to_owned())
+                            .collect(),
+                    );
+                }
+                "--target-bpw" => {
+                    target_bpw = Some(
+                        text(&mut args, "target bpw")?
+                            .parse()
+                            .map_err(|_| invalid("invalid --target-bpw float"))?,
+                    );
+                }
+                "--target-bytes" => {
+                    target_bytes = Some(
+                        text(&mut args, "target bytes")?
+                            .parse()
+                            .map_err(|_| invalid("invalid --target-bytes integer"))?,
+                    );
+                }
+                "--max-l2" => {
+                    max_l2 = Some(
+                        text(&mut args, "max relative L2")?
+                            .parse()
+                            .map_err(|_| invalid("invalid --max-l2 float"))?,
+                    );
+                }
+                "--untraced" => {
+                    untraced = match text(&mut args, "source|w4|w6")?.as_str() {
+                        "source" => UntracedPolicy::Source,
+                        "w4" | "w4a8" => UntracedPolicy::W4a8,
+                        "w6" | "w6a8" => UntracedPolicy::W6a8,
+                        other => return Err(invalid(format!("--untraced must be source|w4|w6, got {other}"))),
+                    };
+                }
+                "--damp" => {
+                    damp = text(&mut args, "damp")?
+                        .parse()
+                        .map_err(|_| invalid("invalid --damp float"))?;
+                }
+                "--gptaq-alpha" => {
+                    gptaq_alpha = text(&mut args, "gptaq alpha")?
+                        .parse()
+                        .map_err(|_| invalid("invalid --gptaq-alpha float"))?;
+                }
+                "--gptaq-max-rel-shift" => {
+                    gptaq_max_rel_shift = Some(
+                        text(&mut args, "gptaq max rel shift")?
+                            .parse()
+                            .map_err(|_| invalid("invalid --gptaq-max-rel-shift float"))?,
+                    );
+                }
+                "--max-rows" => {
+                    max_rows = text(&mut args, "max rows")?
+                        .parse()
+                        .map_err(|_| invalid("invalid --max-rows integer"))?;
+                }
+                "--threads" => {
+                    threads = text(&mut args, "thread count")?
+                        .parse()
+                        .map_err(|_| invalid("invalid --threads integer"))?;
+                }
+                "--allow-trace-source-mismatch" => strict_hash = false,
+                other => return Err(invalid(format!("unexpected option `{other}`"))),
+            }
+        }
+        let budget = match (target_bpw, target_bytes, max_l2) {
+            (Some(b), None, None) => AllocationBudget::TargetBpw(b),
+            (None, Some(b), None) => AllocationBudget::TargetBytes(b),
+            (None, None, Some(l)) => AllocationBudget::MaxRelL2(l),
+            (None, None, None) => AllocationBudget::TargetBpw(5.0),
+            _ => return Err(invalid("specify at most one of --target-bpw, --target-bytes, or --max-l2")),
+        };
+        let layers = explicit_layers.unwrap_or(match profile.as_str() {
+            "h3" => h3_default_layers(),
+            "wan" => wan_default_layers(),
+            other => return Err(invalid(format!("--profile must be h3 or wan, got {other}"))),
+        });
+        let trace = read_trace(&trace_path)?;
+        let clean_trace = clean_trace_path.as_deref().map(read_trace).transpose()?;
+        let (pmap, report) = allocate_fitq_precision(
+            &source,
+            &layers,
+            &trace,
+            clean_trace.as_ref(),
+            budget,
+            untraced,
+            damp,
+            gptaq_alpha,
+            gptaq_max_rel_shift,
+            max_rows,
+            threads,
+            strict_hash,
+        )?;
+        if let Some(p) = out_map {
+            let bytes = serde_json::to_vec_pretty(&pmap)?;
+            std::fs::write(&p, bytes)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(true);
+    }
     if cmd == "nested-int8-probe" {
         let path = PathBuf::from(next_argument(&mut args, "INT8 safetensors")?);
         let tensor = text(&mut args, "tensor name")?;
@@ -109,6 +307,12 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
     let mut profile = String::from("h3");
     let mut explicit_layers = None;
     let mut policy = PrecisionMap::new();
+    let mut trace_file: Option<PathBuf> = None;
+    let mut clean_trace_file: Option<PathBuf> = None;
+    let mut damp = 0.01f64;
+    let mut gptaq_alpha = 1.0f64;
+    let mut gptaq_max_rel_shift: Option<f64> = None;
+    let mut strict_hash = true;
     while let Some(opt) = args.next() {
         match opt.to_str() {
             Some("--bits") => {
@@ -139,6 +343,30 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
                 }
                 policy = serde_json::from_slice(&std::fs::read(path)?)?;
             }
+            Some("--trace") => {
+                trace_file = Some(PathBuf::from(next_argument(&mut args, "activation trace JSON")?));
+            }
+            Some("--clean-trace") => {
+                clean_trace_file = Some(PathBuf::from(next_argument(&mut args, "clean trace JSON")?));
+            }
+            Some("--damp") => {
+                damp = text(&mut args, "damp")?
+                    .parse()
+                    .map_err(|_| invalid("invalid --damp float"))?;
+            }
+            Some("--gptaq-alpha") => {
+                gptaq_alpha = text(&mut args, "gptaq alpha")?
+                    .parse()
+                    .map_err(|_| invalid("invalid --gptaq-alpha float"))?;
+            }
+            Some("--gptaq-max-rel-shift") => {
+                gptaq_max_rel_shift = Some(
+                    text(&mut args, "gptaq max rel shift")?
+                        .parse()
+                        .map_err(|_| invalid("invalid --gptaq-max-rel-shift float"))?,
+                );
+            }
+            Some("--allow-trace-source-mismatch") => strict_hash = false,
             Some("--max-l2") => {
                 max_l2 = Some(
                     text(&mut args, "weight relative L2 limit")?
@@ -236,14 +464,28 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
             "w4a8-run writes a new checkpoint and requires --confirm",
         ));
     }
-    let receipt = run_with_options_cancellable(
-        &req,
-        &policy,
-        refine,
-        resume,
-        |m| eprintln!("{m}"),
-        || false,
-    )?;
+    let receipt = if let Some(tp) = trace_file {
+        let trace = read_trace(&tp)?;
+        let clean = clean_trace_file.as_deref().map(read_trace).transpose()?;
+        let cal = Calibration {
+            trace: &trace,
+            clean_trace: clean.as_ref(),
+            damp,
+            gptaq_alpha,
+            gptaq_max_rel_shift,
+            strict_hash,
+        };
+        run_with_calibration_cancellable(&req, &policy, refine, resume, &cal, |m| eprintln!("{m}"), || false)?
+    } else {
+        run_with_options_cancellable(
+            &req,
+            &policy,
+            refine,
+            resume,
+            |m| eprintln!("{m}"),
+            || false,
+        )?
+    };
     println!("{}", serde_json::to_string_pretty(&receipt)?);
     Ok(true)
 }

@@ -252,9 +252,12 @@ When you have representative pre-linear activation samples from the source model
 
 ```bash
 ojon w4a8-calibrate original.safetensors trace.json --max-l2 0.04 --refine-grid
+ojon w4a8-ldlq-compare original.safetensors trace.json --bits 4 [--clean-trace clean.json]
+ojon w4a8-fitq-allocate original.safetensors trace.json --target-bpw 5.0 --out-map precision.json
+ojon w4a8-run original.safetensors smaller.safetensors --precision-map precision.json --trace trace.json --refine-grid --confirm
 ```
 
-The trace JSON uses schema `ojon.linear_activation_trace.v1`, the original file's `source_sha256`, a `provenance` description and a `layers` object keyed by exact tensor names. Each layer contains a `samples` array with objects containing `group` and `input` (one finite nonzero vector matching the layer input width). Include representative groups of timesteps and modalities. Untraced layers retain their original precision. Save the returned precision map as above. Ojon does not capture runtime activations itself; this is a weight-only output estimate, not complete GPU or video quality validation.
+The trace JSON uses schema `ojon.linear_activation_trace.v1`, the original file's `source_sha256`, a `provenance` description and a `layers` object keyed by exact tensor names. Each layer contains a `samples` array with objects containing `group` and `input` (one finite nonzero vector matching the layer input width). Include representative groups of timesteps and modalities. Passing `--trace` (and optional `--clean-trace` for asymmetric GPTAQ compensation) to `w4a8-run` applies ConvRot-256 block-diagonal FP64 LDLQ/GPTAQ rounding during packed export while keeping untraced layers on standard grid fitting. Ojon does not capture runtime activations itself; linear-output metrics are weight-only estimates, not complete GPU or video quality validation.
 
 ## Uncensor workflow
 

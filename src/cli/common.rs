@@ -113,11 +113,13 @@ Commands:
   ojon checkpoint-compat <left.safetensors> <right.safetensors>   Read-only structural comparison
   ojon video-delta-probe <activation.json>   CPU numerical reference, read-only
   ojon w4a8-calibrate <original.safetensors> <trace.json> --max-l2 FLOAT [--refine-grid] [--profile h3|wan]
+  ojon w4a8-ldlq-compare <source.safetensors> <trace.json> [--bits 4|6] [--clean-trace clean.json] [--damp FLOAT] [--max-rows N]
+  ojon w4a8-fitq-allocate <source.safetensors> <trace.json> [--out-map MAP.json] [--target-bpw FLOAT|--target-bytes N|--max-l2 FLOAT] [--clean-trace clean.json] [--untraced source|w4|w6]
   ojon w4a8-audit <original-or-int8.safetensors> --max-l2 FLOAT [--refine-grid] [--profile h3|wan]
   ojon w4a8-adaptive <source.safetensors> <output.safetensors> --max-l2 FLOAT [--profile h3|wan] [--refine-grid] [--confirm]
   ojon nested-int8-probe <source.safetensors> <tensor-name> [--rows N]
   ojon w4a8-plan <original.safetensors> <output.safetensors> [--bits 4|6] [--profile h3|wan] [--precision-map FILE.json] [--refine-grid]
-  ojon w4a8-run  <original.safetensors> <output.safetensors> [same options] [--resume] --confirm
+  ojon w4a8-run  <original.safetensors> <output.safetensors> [same options] [--trace FILE.json] [--clean-trace FILE.json] [--resume] --confirm
   ojon minimax-checkpoint-plan <original-MiniMax-H3.safetensors> <new-NVFP4.safetensors> [--converter ctq] [--device cpu|cuda|xpu|auto]
   ojon minimax-checkpoint-run  <original-MiniMax-H3.safetensors> <new-NVFP4.safetensors> [same options] --confirm
   ojon minimax-w4a4-plan <local-MiniMax-H3-Diffusers-dir> <new-artifact-dir> [--component fl2va|ref2va|text_encoder] [--device cuda|xpu|cpu|auto] [--python python]

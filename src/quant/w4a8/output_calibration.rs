@@ -18,7 +18,7 @@ use std::{
     path::Path,
 };
 
-const MAX_JSON: u64 = 64 * 1024 * 1024;
+const MAX_JSON: u64 = 1024 * 1024 * 1024;
 const MAX_VALUES: usize = 4 * 1024 * 1024;
 const MAX_SAMPLES_PER_LAYER: usize = 128;
 const MAX_GROUPS: usize = 32;
@@ -40,7 +40,7 @@ pub struct Trace {
 pub struct Layer {
     pub samples: Vec<Sample>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sample {
     /// Explicit user/runtime label, e.g. high-noise / low-noise / audio.
@@ -49,12 +49,11 @@ pub struct Sample {
 }
 pub fn read_trace(path: &Path) -> io::Result<Trace> {
     let f = File::open(path)?;
-    let mut raw = Vec::new();
-    f.take(MAX_JSON + 1).read_to_end(&mut raw)?;
-    if raw.len() as u64 > MAX_JSON {
-        return Err(invalid("calibration trace exceeds 64 MiB"));
+    if f.metadata()?.len() > MAX_JSON {
+        return Err(invalid("calibration trace exceeds 1024 MiB"));
     }
-    Ok(serde_json::from_slice(&raw)?)
+    let reader = std::io::BufReader::with_capacity(1 << 20, f.take(MAX_JSON));
+    Ok(serde_json::from_reader(reader)?)
 }
 #[derive(Default)]
 struct Stats {
@@ -201,11 +200,17 @@ pub fn calibrate(
     let catalog = read_safetensors_header(&req.source)?;
     let selected = convert::selected_names(req)?;
     let mut values = 0usize;
+    let mut src = File::open(&req.source)?;
     for (name, layer) in &trace.layers {
         if !selected.contains(name) {
             return Err(invalid(format!("trace tensor not selected: {name}")));
         }
         let t = &catalog[name];
+        let logical_cols = if t.dtype == "I8" {
+            Int8Source::inspect(&mut src, name, t, &catalog)?.logical_cols()
+        } else {
+            t.shape[1]
+        };
         if layer.samples.is_empty() || layer.samples.len() > MAX_SAMPLES_PER_LAYER {
             return Err(invalid(format!(
                 "{name}: expected 1–128 activation samples"
@@ -215,7 +220,7 @@ pub fn calibrate(
         for s in &layer.samples {
             if s.group.trim().is_empty()
                 || s.group.len() > 128
-                || s.input.len() != t.shape[1]
+                || s.input.len() != logical_cols
                 || s.input.iter().any(|x| !x.is_finite())
                 || !s.input.iter().any(|x| *x != 0.)
             {
@@ -237,7 +242,6 @@ pub fn calibrate(
     if !hash.eq_ignore_ascii_case(&trace.source_sha256) {
         return Err(invalid("activation trace source SHA256 mismatch"));
     }
-    let mut src = File::open(&req.source)?;
     let mut reports = BTreeMap::new();
     let mut policy = BTreeMap::new();
     let mut counts = BTreeMap::<String, usize>::new();

@@ -127,7 +127,7 @@ pub fn wan_default_layers() -> Vec<String> {
         .collect()
 }
 
-fn glob(pattern: &str, name: &str) -> bool {
+pub(super) fn glob(pattern: &str, name: &str) -> bool {
     let (p, n): (Vec<&str>, Vec<&str>) = (pattern.split('.').collect(), name.split('.').collect());
     p.len() == n.len() && p.iter().zip(&n).all(|(a, b)| *a == "*" || a == b)
 }
@@ -182,7 +182,7 @@ pub(crate) fn read_metadata(path: &Path) -> io::Result<Map<String, Value>> {
         .unwrap_or_default())
 }
 
-fn quant_entries(prefix: &str, n: usize, k: usize, bits: Bits) -> Vec<Entry> {
+pub(super) fn quant_entries(prefix: &str, n: usize, k: usize, bits: Bits) -> Vec<Entry> {
     let conf = json!({"format": format_name(bits)}).to_string();
     let mut v = vec![
         Entry {
@@ -287,10 +287,7 @@ fn prepare(req: &Request, policy: &PrecisionMap) -> io::Result<Prepared> {
             continue;
         }
         let spec = Int8Source::inspect(&mut src, name, t, &tensors)?;
-        for aux in [
-            format!("{stem}.weight_scale"),
-            format!("{stem}.comfy_quant"),
-        ] {
+        for aux in spec.aux_keys(stem) {
             if policy.contains_key(&aux) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -319,6 +316,7 @@ fn prepare(req: &Request, policy: &PrecisionMap) -> io::Result<Prepared> {
             None => (int8.contains_key(name) || selected(req, name, t)).then_some(req.bits),
         };
         if let Some(bits) = bits {
+            let logical_k = int8.get(name).map_or(t.shape[1], Int8Source::logical_cols);
             if t.shape.len() != 2
                 || !(int8.contains_key(name) || matches!(t.dtype.as_str(), "F16" | "BF16" | "F32"))
                 || !name.ends_with(".weight")
@@ -328,7 +326,7 @@ fn prepare(req: &Request, policy: &PrecisionMap) -> io::Result<Prepared> {
                     format!("{name}: expected floating linear weight"),
                 ));
             }
-            check_shape(t.shape[0], t.shape[1], bits)
+            check_shape(t.shape[0], logical_k, bits)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             if !int8.contains_key(name) {
                 stream::row_bytes(t)?;
@@ -336,7 +334,7 @@ fn prepare(req: &Request, policy: &PrecisionMap) -> io::Result<Prepared> {
             entries.extend(quant_entries(
                 name.trim_end_matches(".weight"),
                 t.shape[0],
-                t.shape[1],
+                logical_k,
                 bits,
             ));
             actions.push((name.clone(), Some(bits)));
@@ -500,12 +498,25 @@ fn write_source_matrix<W: Write + Seek>(
     bits: Bits,
     threads: usize,
     refine: bool,
+    calib: Option<stream::LdlqCalibration<'_>>,
 ) -> io::Result<(bool, ErrorStats)> {
+    let opts = super::matrix::Options { bits, threads, refine };
     if let Some(spec) = packed {
-        stream::write_int8_matrix(src, out, t, spec, super::matrix::Options { bits, threads, refine }, None)
+        stream::write_int8_matrix_calibrated(src, out, t, spec, opts, calib, None)
+    } else if let Some(cal) = calib {
+        stream::write_calibrated_float_matrix(src, out, t, opts, cal)
     } else {
         stream::write_matrix_mode(src, out, t, bits, threads, refine)
     }
+}
+
+pub struct Calibration<'a> {
+    pub trace: &'a super::output_calibration::Trace,
+    pub clean_trace: Option<&'a super::output_calibration::Trace>,
+    pub damp: f64,
+    pub gptaq_alpha: f64,
+    pub gptaq_max_rel_shift: Option<f64>,
+    pub strict_hash: bool,
 }
 
 /// Data-free, exact weight reconstruction audit for the selected layers.
@@ -554,6 +565,7 @@ fn audit_precision_mode(
             Bits::Four,
             req.threads,
             refine,
+            None,
         )?;
         let ja = a.json();
         let w4_passes = ja["relative_l2"].as_f64().is_some_and(|v| v <= max_l2);
@@ -569,6 +581,7 @@ fn audit_precision_mode(
                 Bits::Six,
                 req.threads,
                 refine,
+                None,
             )?;
             b.json()
         };
@@ -657,6 +670,7 @@ pub fn adaptive(
             &policy,
             refine,
             false,
+            None,
             &mut progress,
             || false,
             Some((&source_hash, max_l2)),
@@ -739,7 +753,27 @@ pub fn run_with_options_cancellable(
     progress: impl FnMut(&str),
     cancelled: impl Fn() -> bool,
 ) -> io::Result<Value> {
-    run_guarded(req, policy, refine, resume, progress, cancelled, None)
+    run_guarded(req, policy, refine, resume, None, progress, cancelled, None)
+}
+pub fn run_with_calibration_cancellable(
+    req: &Request,
+    policy: &PrecisionMap,
+    refine: bool,
+    resume: bool,
+    calibration: &Calibration<'_>,
+    progress: impl FnMut(&str),
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Value> {
+    run_guarded(
+        req,
+        policy,
+        refine,
+        resume,
+        Some(calibration),
+        progress,
+        cancelled,
+        None,
+    )
 }
 
 fn run_guarded(
@@ -747,6 +781,7 @@ fn run_guarded(
     policy: &PrecisionMap,
     refine: bool,
     resume: bool,
+    calibration: Option<&Calibration<'_>>,
     mut progress: impl FnMut(&str),
     cancelled: impl Fn() -> bool,
     gate: Option<(&str, f64)>,
@@ -762,6 +797,12 @@ fn run_guarded(
         }
     };
     check_cancel()?;
+    let trace_hash_matched = if let Some(cal) = calibration {
+        let (_, matched) = super::ldlq::validate_trace_source(&req.source, cal.trace, cal.strict_hash)?;
+        Some(matched)
+    } else {
+        None
+    };
     if req.output.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -793,7 +834,7 @@ fn run_guarded(
             Some(bits) => quant_entries(
                 name.trim_end_matches(".weight"),
                 t.shape[0],
-                t.shape[1],
+                int8.get(name).map_or(t.shape[1], Int8Source::logical_cols),
                 *bits,
             )
             .iter()
@@ -876,6 +917,7 @@ fn run_guarded(
     }
 
     let mut pending_copy_saves = 0usize;
+    let (mut ldlq_count, mut gptaq_count, mut als_count) = (0usize, 0usize, 0usize);
     for (step, &idx) in exec_order.iter().enumerate() {
         let (name, quant) = &plan[idx];
         if state.completed.contains_key(name) {
@@ -911,7 +953,46 @@ fn run_guarded(
             }
             continue;
         };
-        let (n, k) = (t.shape[0], t.shape[1]);
+        let (n, k) = (
+            t.shape[0],
+            int8.get(name).map_or(t.shape[1], Int8Source::logical_cols),
+        );
+        let prepared_cal = if let Some(cal) = calibration {
+            if let Some(ql) = cal.trace.layers.get(name) {
+                let quant_refs: Vec<&[f32]> = ql.samples.iter().map(|s| s.input.as_slice()).collect();
+                let clean_refs: Option<Vec<&[f32]>> = cal
+                    .clean_trace
+                    .and_then(|ct| ct.layers.get(name))
+                    .map(|l| l.samples.iter().map(|s| s.input.as_slice()).collect());
+                let gptaq = super::ldlq::prepare_gptaq_blocks(
+                    clean_refs.as_deref(),
+                    &quant_refs,
+                    k,
+                    cal.damp,
+                    if clean_refs.is_some() { cal.gptaq_alpha } else { 0.0 },
+                )
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                Some((gptaq, cal.gptaq_max_rel_shift))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let quantizer_tag = match &prepared_cal {
+            Some((g, _)) if !g.shifts.is_empty() => {
+                gptaq_count += 1;
+                "fitq_gptaq"
+            }
+            Some(_) => {
+                ldlq_count += 1;
+                "fitq_ldlq"
+            }
+            None => {
+                als_count += 1;
+                "ojon_als"
+            }
+        };
         out.write_all(json!({"format":format_name(bits)}).to_string().as_bytes())?;
         let (was_fitted, stats) = write_source_matrix(
             &mut src,
@@ -921,12 +1002,17 @@ fn run_guarded(
             bits,
             req.threads,
             refine,
+            prepared_cal.as_ref().map(|(g, cap)| stream::LdlqCalibration {
+                gptaq: g,
+                max_rel_shift: *cap,
+            }),
         )?;
         if was_fitted {
             fitted.push(name.clone());
         }
         let mut report = stats.json();
         report["format"] = json!(format_name(bits));
+        report["quantizer"] = json!(quantizer_tag);
         errors.insert(name.clone(), report.clone());
         total.combine(&stats);
         if resume {
@@ -999,12 +1085,21 @@ fn run_guarded(
     progress("Publishing validated checkpoint (no overwrite)");
     publish_validated(&part, &req.output, &mut guard)?;
     let _ = fs::remove_file(&resume_path);
+    let mut source_formats = BTreeSet::<&'static str>::new();
+    for s in int8.values() {
+        source_formats.insert(s.source_label());
+    }
     Ok(json!({
         "schema": "ojon.w4a8_convert.v1",
         "source": req.source, "output": req.output, "format": format_name(req.bits),
         "tensors_quantized": quantized, "tensors_copied": plan.len() - quantized,
         "int8_source_tensors":int8.len(),"compatible_rotation_reused":int8.values().filter(|s|s.compatible_rotation()).count(),"full_precision_intermediate":false,
-        "reconstruction_reference":"decoded source weights (not original BF16 for INT8 input)",
+        "source_formats": source_formats,
+        "calibrated_ldlq_layers": ldlq_count,
+        "calibrated_gptaq_layers": gptaq_count,
+        "als_fallback_layers": als_count,
+        "trace_source_hash_matched": trace_hash_matched,
+        "reconstruction_reference":"decoded source weights (not original BF16 for INT8/W6A8 input)",
         "source_bytes": source_bytes, "output_bytes": fs::metadata(&req.output)?.len(),
         "fitted_codebooks": fitted, "row_streaming": true, "grid_refinement":refine, "resumable": resume, "precision_override_count":policy.len(),
         "reconstruction":total.json(), "tensor_reconstruction":errors, "video_quality_verified":false,

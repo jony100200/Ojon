@@ -7,6 +7,7 @@ pub mod compatibility;
 pub mod convert;
 pub mod hadamard;
 mod int8_source;
+pub mod ldlq;
 pub mod levels;
 pub mod matrix;
 pub mod nested_int8;

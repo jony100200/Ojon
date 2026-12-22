@@ -1,10 +1,17 @@
 //! Bounded row batches, one codebook per tensor, direct writes to planned offsets.
 use super::int8_source::Int8Source;
+use super::ldlq::{self, PreparedGptaq};
 use super::matrix::Options;
 
 type Observer<'a> = dyn FnMut(&[f32], &[f32]) -> io::Result<()> + 'a;
 use super::quantize::{Bits, RotDtype, CONVROT, GROUP};
 use super::{codebook, levels, matrix, numeric, pack, quantize};
+
+#[derive(Clone, Copy)]
+pub(super) struct LdlqCalibration<'a> {
+    pub gptaq: &'a PreparedGptaq,
+    pub max_rel_shift: Option<f64>,
+}
 use crate::models::weight_patch::TensorLoc;
 use serde_json::{json, Value};
 use std::fs::File;
@@ -172,8 +179,18 @@ pub(super) fn write_matrix_mode<R: Read + Seek, W: Write + Seek>(
             refine,
         },
         BATCH_BYTES,
+        None,
         |_, _| Ok(()),
     )
+}
+pub(super) fn write_calibrated_float_matrix<R: Read + Seek, W: Write + Seek>(
+    src: &mut R,
+    out: &mut W,
+    t: &TensorLoc,
+    options: Options,
+    calib: LdlqCalibration<'_>,
+) -> io::Result<(bool, ErrorStats)> {
+    write_matrix_batched(src, out, t, options, BATCH_BYTES, Some(calib), |_, _| Ok(()))
 }
 /// Observe exactly the reconstructed rows used by the existing packer, without
 /// materializing a dense checkpoint or introducing a second quantization path.
@@ -196,6 +213,7 @@ pub(super) fn observe_matrix<R: Read + Seek, W: Write + Seek>(
             refine,
         },
         BATCH_BYTES,
+        None,
         observe,
     )
 }
@@ -205,6 +223,7 @@ fn write_matrix_batched<R: Read + Seek, W: Write + Seek>(
     t: &TensorLoc,
     options: Options,
     budget: usize,
+    calib: Option<LdlqCalibration<'_>>,
     mut observe: impl FnMut(&[f32], &[f32]) -> io::Result<()>,
 ) -> io::Result<(bool, ErrorStats)> {
     let (n, k) = (t.shape[0], t.shape[1]);
@@ -218,12 +237,13 @@ fn write_matrix_batched<R: Read + Seek, W: Write + Seek>(
         options,
         batch,
         Some(matrix::rot_dtype(&t.dtype)),
+        calib,
         &mut load,
         Some(&mut observe),
     )
 }
 
-/// INT8 input shares the same sampler, packer, output offsets and error accounting.
+/// INT8/Packed ConvRot input shares the same sampler, packer, output offsets and error accounting.
 /// Compatible source weights are never unrotated just to rotate them again.
 pub(super) fn write_int8_matrix<W: Write + Seek>(
     src: &mut File,
@@ -233,7 +253,18 @@ pub(super) fn write_int8_matrix<W: Write + Seek>(
     options: Options,
     observe: Option<&mut Observer<'_>>,
 ) -> io::Result<(bool, ErrorStats)> {
-    let (n, k) = (t.shape[0], t.shape[1]);
+    write_int8_matrix_calibrated(src, out, t, spec, options, None, observe)
+}
+pub(super) fn write_int8_matrix_calibrated<W: Write + Seek>(
+    src: &mut File,
+    out: &mut W,
+    t: &TensorLoc,
+    spec: &Int8Source,
+    options: Options,
+    calib: Option<LdlqCalibration<'_>>,
+    observe: Option<&mut Observer<'_>>,
+) -> io::Result<(bool, ErrorStats)> {
+    let (n, k) = (t.shape[0], spec.logical_cols());
     matrix::check_shape(n, k, options.bits).map_err(invalid)?;
     let batch = (BATCH_BYTES / (k * 4)).max(1).min(n);
     let rotation = if spec.compatible_rotation() {
@@ -248,6 +279,7 @@ pub(super) fn write_int8_matrix<W: Write + Seek>(
         options,
         batch,
         rotation,
+        calib,
         &mut |start, count, dst| reader.read(start, count, dst),
         observe,
     )
@@ -263,9 +295,15 @@ fn write_rows<W: Write + Seek>(
     }: Options,
     batch: usize,
     rotation: Option<RotDtype>,
+    calib: Option<LdlqCalibration<'_>>,
     load: &mut impl FnMut(usize, usize, &mut [f32]) -> io::Result<()>,
     mut observe: Option<&mut Observer<'_>>,
 ) -> io::Result<(bool, ErrorStats)> {
+    if let Some(cal) = calib {
+        if cal.gptaq.dim != k {
+            return Err(invalid("LDLQ calibration width does not match tensor columns"));
+        }
+    }
     let (table, fitted) = table_rows(n, k, bits, rotation, load)?;
     let already_rotated = rotation.is_none();
     let packed_row = k * bits.count() / 8;
@@ -281,19 +319,24 @@ fn write_rows<W: Write + Seek>(
         .checked_add(n as u64 * groups as u64)
         .ok_or_else(|| invalid("offset overflow"))?;
     let mut stats = ErrorStats::default();
+    let eff_threads = threads.clamp(1, MAX_THREADS);
     // Allocate for the largest batch once. The decoded source is immutable during
     // quantization, so reconstruction can reuse it without re-reading or decoding.
     let capacity = batch.min(n);
     let mut originals = std::sync::Arc::new(vec![0.; capacity * k]);
-    let mut workers = matrix::BatchWorkers::new(
-        k,
-        bits,
-        threads.clamp(1, MAX_THREADS),
-        &table,
-        rotation,
-        refine,
-        capacity,
-    )?;
+    let mut workers = if calib.is_none() {
+        Some(matrix::BatchWorkers::new(
+            k,
+            bits,
+            eff_threads,
+            &table,
+            rotation,
+            refine,
+            capacity,
+        )?)
+    } else {
+        None
+    };
     let mut qdata = vec![0; capacity * packed_row];
     let mut s_rel = vec![0; capacity * groups];
     let mut s_channel = vec![0.; capacity];
@@ -314,7 +357,67 @@ fn write_rows<W: Write + Seek>(
         let batch_input = std::sync::Arc::get_mut(&mut originals)
             .ok_or_else(|| invalid("worker retained completed input"))?;
         load(start, count, &mut batch_input[..count * k])?;
-        workers.run(&originals, count, qdata, s_rel, s_channel)?;
+        if let Some(cal) = calib {
+            let chunk_rows = ((count + eff_threads - 1) / eff_threads).max(1);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for ((orig_chunk, q_chunk), (sr_chunk, sc_chunk)) in originals[..count * k]
+                    .chunks(chunk_rows * k)
+                    .zip(qdata.chunks_mut(chunk_rows * packed_row))
+                    .zip(
+                        s_rel
+                            .chunks_mut(chunk_rows * groups)
+                            .zip(s_channel.chunks_mut(chunk_rows)),
+                    )
+                {
+                    let table_ref = &table;
+                    handles.push(scope.spawn(move || -> io::Result<()> {
+                        let mut w_rot = vec![0.0f32; k];
+                        let mut w_star = vec![0.0f32; k];
+                        let mut rot_scratch = vec![0.0f32; CONVROT];
+                        for (((row, qp), srp), scp) in orig_chunk
+                            .chunks_exact(k)
+                            .zip(q_chunk.chunks_exact_mut(packed_row))
+                            .zip(sr_chunk.chunks_exact_mut(groups))
+                            .zip(sc_chunk.iter_mut())
+                        {
+                            w_rot.copy_from_slice(row);
+                            if let Some(dt) = rotation {
+                                quantize::rotate_row(&mut w_rot, dt, &mut rot_scratch);
+                            }
+                            ldlq::apply_gptaq_row_shift(
+                                &w_rot,
+                                &cal.gptaq.shifts,
+                                cal.max_rel_shift,
+                                &mut w_star,
+                            )
+                            .map_err(invalid)?;
+                            let (ch, _) = ldlq::quantize_row_ldlq(
+                                &w_star,
+                                &cal.gptaq.blocks,
+                                table_ref,
+                                bits,
+                                refine,
+                                qp,
+                                srp,
+                            )
+                            .map_err(invalid)?;
+                            *scp = ch;
+                        }
+                        Ok(())
+                    }));
+                }
+                for h in handles {
+                    h.join().map_err(|_| invalid("LDLQ worker thread panicked"))??;
+                }
+                Ok::<_, io::Error>(())
+            })?;
+        } else {
+            workers
+                .as_mut()
+                .unwrap()
+                .run(&originals, count, qdata, s_rel, s_channel)?;
+        }
         // Keep reconstruction and observation in the original deterministic row order.
         for r in 0..count {
             let original = &originals[r * k..(r + 1) * k];
@@ -487,6 +590,7 @@ mod tests {
                             refine: true,
                         },
                         batch_rows * k * width,
+                        None,
                         |original, restored| {
                             for (&x, bytes) in original.iter().zip(
                                 raw[observed * k * width..(observed + 1) * k * width]
@@ -537,6 +641,7 @@ mod tests {
                 refine: true,
             },
             raw.len(),
+            None,
             |_, _| Ok(()),
         )
         .unwrap_err();
@@ -571,6 +676,7 @@ mod tests {
                     refine: false,
                 },
                 3 * k * 4,
+                None,
                 |_, _| Ok(()),
             )
             .unwrap();
