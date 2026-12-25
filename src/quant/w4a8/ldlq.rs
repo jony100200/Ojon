@@ -46,7 +46,7 @@ pub struct PreparedHessian {
 /// Accumulate rotated input activations `X` (`[n_samples, dim]`) into symmetric `H = (1/N) X_rot^T X_rot`.
 /// Each row is rotated in 256-column ConvRot blocks so `H` lives in the exact same rotated basis as `W_rot`.
 pub fn accumulate_rotated_hessian(samples: &[&[f32]], dim: usize) -> Result<Vec<f64>, String> {
-    if samples.is_empty() || dim == 0 || dim % CONVROT != 0 {
+    if samples.is_empty() || dim == 0 || !dim.is_multiple_of(CONVROT) {
         return Err(format!(
             "invalid calibration geometry: samples={}, dim={} (must be non-empty and multiple of {CONVROT})",
             samples.len(),
@@ -92,7 +92,7 @@ pub fn accumulate_rotated_hessian(samples: &[&[f32]], dim: usize) -> Result<Vec<
 /// Fast and memory-lean for wide DiT layers (`dim = 5376..14336`) while capturing 100% of
 /// intra-ConvRot-block correlations.
 pub fn accumulate_rotated_block_hessians(samples: &[&[f32]], dim: usize) -> Result<Vec<Vec<f64>>, String> {
-    if samples.is_empty() || dim == 0 || dim % CONVROT != 0 {
+    if samples.is_empty() || dim == 0 || !dim.is_multiple_of(CONVROT) {
         return Err(format!(
             "invalid calibration geometry: samples={}, dim={} (must be non-empty and multiple of {CONVROT})",
             samples.len(),
@@ -111,7 +111,7 @@ pub fn accumulate_rotated_block_hessians(samples: &[&[f32]], dim: usize) -> Resu
         if s.iter().any(|v| !v.is_finite()) {
             return Err(format!("sample {idx} contains non-finite activation"));
         }
-        for (b, chunk) in s.chunks_exact(CONVROT).enumerate() {
+        for (b, chunk) in s.as_chunks::<CONVROT>().0.iter().enumerate() {
             block.copy_from_slice(chunk);
             rotate_group(&mut block, &mut scratch);
             let hb = &mut hs[b];
@@ -318,7 +318,7 @@ pub fn quantize_row_ldlq(
 ) -> Result<(f32, Vec<f32>), String> {
     let dim = w_rot.len();
     let total_dim: usize = blocks.iter().map(|b| b.dim).sum();
-    if total_dim != dim || dim % GROUP != 0 {
+    if total_dim != dim || !dim.is_multiple_of(GROUP) {
         return Err(format!("LDLQ block dims sum to {total_dim} != row len {dim}"));
     }
     if blocks.iter().any(|b| b.dim % GROUP != 0) {
@@ -431,7 +431,7 @@ pub fn accumulate_rotated_gptaq_cross_blocks(
     if clean_samples.len() != quant_samples.len()
         || quant_samples.is_empty()
         || dim == 0
-        || dim % CONVROT != 0
+        || !dim.is_multiple_of(CONVROT)
     {
         return Err(format!(
             "invalid GPTAQ cross geometry: clean={}, quant={}, dim={dim}",
@@ -457,8 +457,8 @@ pub fn accumulate_rotated_gptaq_cross_blocks(
             return Err(format!("GPTAQ sample {idx} contains non-finite activation"));
         }
         for (b, (cc, qq)) in xc
-            .chunks_exact(CONVROT)
-            .zip(xq.chunks_exact(CONVROT))
+            .as_chunks::<CONVROT>().0.iter()
+            .zip(xq.as_chunks::<CONVROT>().0.iter())
             .enumerate()
         {
             c_blk.copy_from_slice(cc);
@@ -676,7 +676,7 @@ fn read_strided_rotated_rows(
         }
         Ok((n, dim, spec.source_label().to_string(), out))
     } else {
-        if t.shape.len() != 2 || t.shape[1] == 0 || t.shape[1] % CONVROT != 0 {
+        if t.shape.len() != 2 || t.shape[1] == 0 || !t.shape[1].is_multiple_of(CONVROT) {
             return Err(inv(format!(
                 "{name}: expected 2D weight with in_dim multiple of {CONVROT}, got {:?}",
                 t.shape
@@ -712,6 +712,7 @@ fn read_strided_rotated_rows(
 
 /// Compare RTN, Ojon refined-ALS, FITQ LDLQ, and optional GPTAQ (paired `clean_trace`)
 /// across all traced layers of floating, `int8_tensorwise`, or packed `w6a8_int8` checkpoints.
+#[allow(clippy::too_many_arguments)]
 pub fn compare_checkpoint_gptaq(
     source: &Path,
     trace: &Trace,
@@ -1011,6 +1012,7 @@ impl Ord for HeapItem {
 
 /// F03 Adaptive Precision Allocation (marginal distortion gain per byte across W4A8/W6A8/Source)
 /// using calibrated LDLQ/GPTAQ linear output error on real activations.
+#[allow(clippy::too_many_arguments)]
 pub fn allocate_fitq_precision(
     source: &Path,
     layers: &[String],
@@ -1134,7 +1136,7 @@ pub fn allocate_fitq_precision(
                 Bits::Four => dim / 2,
                 Bits::Six => (dim * 3) / 4,
             };
-            let chunk_sz = (rot_rows.len() + threads - 1) / threads;
+            let chunk_sz = rot_rows.len().div_ceil(threads);
             let partial: Vec<(f64, f64)> = std::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for chunk in rot_rows.chunks(chunk_sz.max(1)) {
@@ -1459,9 +1461,9 @@ mod tests {
             let f0 = next_f() * 3.0;
             let f1 = next_f() * 2.5;
             let f2 = next_f() * 2.0;
-            for j in 0..dim {
+            for (j, v) in s.iter_mut().enumerate() {
                 let t = j as f32 * 0.05;
-                s[j] = f0 * t.sin() + f1 * (2.0 * t).cos() + f2 * (0.5 * t).sin() + next_f() * 0.15;
+                *v = f0 * t.sin() + f1 * (2.0 * t).cos() + f2 * (0.5 * t).sin() + next_f() * 0.15;
             }
             raw_samples.push(s);
         }

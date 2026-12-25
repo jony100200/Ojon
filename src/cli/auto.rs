@@ -254,23 +254,6 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
     Ok(true)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn presets_are_ordered_from_loose_to_tight() {
-        let (b1, f1, k1, p1) = Preset::Smallest.knobs();
-        let (b2, f2, k2, p2) = Preset::Balanced.knobs();
-        let (b3, f3, k3, p3) = Preset::Safest.knobs();
-        assert!(k1 > k2 && k2 > k3 && p1 > p2 && p2 > p3);
-        assert_eq!((b1, b2, b3), ("q4_k", "q5_k", "q6_k"));
-        assert_eq!((f1, f2, f3), ("iq2_s", "iq3_s", "q4_k"));
-        assert_eq!(Preset::parse("balanced").unwrap(), Preset::Balanced);
-        assert!(Preset::parse("fastest").is_err());
-    }
-}
-
 /// `data/calibration.txt` next to the executable (installed layout) or two levels up (cargo target/release), then the
 /// current folder, then `calibration*.txt` in the user corpora folder.
 fn bundled_calibration() -> Option<PathBuf> {
@@ -289,4 +272,21 @@ fn bundled_calibration() -> Option<PathBuf> {
         .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("calibration")) && p.is_file()).collect();
     v.sort();
     v.into_iter().next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_are_ordered_from_loose_to_tight() {
+        let (b1, f1, k1, p1) = Preset::Smallest.knobs();
+        let (b2, f2, k2, p2) = Preset::Balanced.knobs();
+        let (b3, f3, k3, p3) = Preset::Safest.knobs();
+        assert!(k1 > k2 && k2 > k3 && p1 > p2 && p2 > p3);
+        assert_eq!((b1, b2, b3), ("q4_k", "q5_k", "q6_k"));
+        assert_eq!((f1, f2, f3), ("iq2_s", "iq3_s", "q4_k"));
+        assert_eq!(Preset::parse("balanced").unwrap(), Preset::Balanced);
+        assert!(Preset::parse("fastest").is_err());
+    }
 }

@@ -88,7 +88,7 @@ impl Int8Source {
                         .map_err(|_| invalid("ConvRot size overflow"))?,
                     };
                     hadamard::check_size(size).map_err(invalid)?;
-                    if size > k || k % size != 0 {
+                    if size > k || !k.is_multiple_of(size) {
                         return Err(invalid("ConvRot group does not divide row"));
                     }
                     Ok(size)
@@ -104,7 +104,7 @@ impl Int8Source {
                         .map_err(|_| invalid("ConvRot size overflow"))?,
                     };
                     hadamard::check_size(size).map_err(invalid)?;
-                    if size > k || k % size != 0 {
+                    if size > k || !k.is_multiple_of(size) {
                         return Err(invalid("ConvRot group does not divide row"));
                     }
                     Ok(size)
@@ -194,7 +194,7 @@ impl Int8Source {
                     src.seek(SeekFrom::Start(cb.offset))?;
                     src.read_exact(&mut raw_cb)?;
                     let t: Vec<f32> = raw_cb
-                        .chunks_exact(4)
+                        .as_chunks::<4>().0.iter()
                         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                         .collect();
                     if t.iter().any(|x| !x.is_finite()) {

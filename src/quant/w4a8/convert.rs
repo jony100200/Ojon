@@ -490,6 +490,7 @@ pub(super) fn selected_names(req: &Request) -> io::Result<BTreeSet<String>> {
         .collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_source_matrix<W: Write + Seek>(
     src: &mut File,
     out: &mut W,
@@ -776,6 +777,7 @@ pub fn run_with_calibration_cancellable(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_guarded(
     req: &Request,
     policy: &PrecisionMap,

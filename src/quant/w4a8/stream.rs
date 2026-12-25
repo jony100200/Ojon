@@ -285,6 +285,7 @@ pub(super) fn write_int8_matrix_calibrated<W: Write + Seek>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_rows<W: Write + Seek>(
     out: &mut W,
     [n, k]: [usize; 2],
@@ -358,7 +359,7 @@ fn write_rows<W: Write + Seek>(
             .ok_or_else(|| invalid("worker retained completed input"))?;
         load(start, count, &mut batch_input[..count * k])?;
         if let Some(cal) = calib {
-            let chunk_rows = ((count + eff_threads - 1) / eff_threads).max(1);
+            let chunk_rows = count.div_ceil(eff_threads).max(1);
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for ((orig_chunk, q_chunk), (sr_chunk, sc_chunk)) in originals[..count * k]
