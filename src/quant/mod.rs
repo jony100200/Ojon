@@ -10,6 +10,8 @@ pub mod exl3;
 pub mod kld;
 pub mod expert_prune;
 pub mod kquant;
+pub mod grams;
+pub mod ldlq_grid;
 pub mod packed;
 pub mod ple;
 pub mod ppl;
