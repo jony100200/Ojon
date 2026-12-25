@@ -8,6 +8,7 @@ pub mod corpus;
 pub mod embed_parity;
 pub mod exl3;
 pub mod kld;
+pub mod expert_prune;
 pub mod kquant;
 pub mod packed;
 pub mod ple;

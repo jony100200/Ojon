@@ -44,6 +44,7 @@ pub fn ggml_type_name(storage_type: u32) -> &'static str {
         34 => "TQ1_0",
         35 => "TQ2_0",
         39 => "MXFP4",
+        40 => "NVFP4",
         _ => "UNKNOWN",
     }
 }
@@ -83,6 +84,7 @@ pub fn ggml_type_block_info(storage_type: u32) -> Option<(u64, u64)> {
         34 => Some((256, 54)),  // TQ1_0
         35 => Some((256, 66)),  // TQ2_0
         39 => Some((32, 17)),   // MXFP4
+        40 => Some((64, 36)),   // NVFP4: 4 UE4M3 sub-block scales + 32 bytes of E2M1
         _ => None,
     }
 }
