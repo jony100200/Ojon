@@ -70,13 +70,13 @@ impl Tensor {
         let mut f = File::open(&self.file)?;
         f.seek(SeekFrom::Start(self.at + (e * bytes) as u64))?;
         f.read_exact(&mut raw)?;
-        let u16s = |f: fn(u16) -> f32| raw.chunks_exact(2).map(|b| f(u16::from_le_bytes([b[0], b[1]]))).collect();
+        let u16s = |f: fn(u16) -> f32| raw.as_chunks::<2>().0.iter().map(|b| f(u16::from_le_bytes([b[0], b[1]]))).collect();
         Ok(match self.kind {
-            0 => raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
+            0 => raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
             1 => u16s(f16_to_f32),
             30 => u16s(|v| f32::from_bits(u32::from(v) << 16)),
             _ => raw
-                .chunks_exact(34)
+                .as_chunks::<34>().0.iter()
                 .flat_map(|b| {
                     let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
                     b[2..].iter().map(move |&v| f32::from(v as i8) * d)
@@ -101,13 +101,13 @@ fn read_recording(path: &Path, experts: usize) -> io::Result<Recording> {
             p += len;
             raw.get(p - len..p).ok_or_else(|| bad("recording is cut off"))
         };
-        let head: Vec<usize> = take(12)?.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).collect();
+        let head: Vec<usize> = take(12)?.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).collect();
         let (count, k) = (head[0], head[2]);
-        let first = if out.n == 0 { 0 } else { out.x.len() / out.n };
+        let first = out.x.len().checked_div(out.n).unwrap_or(0);
         out.n = head[1];
-        out.x.extend(take(2 * count * out.n)?.chunks_exact(2).map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))));
+        out.x.extend(take(2 * count * out.n)?.as_chunks::<2>().0.iter().map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))));
         let ids = take(2 * count * k)?;
-        for (i, (id, w)) in ids.chunks_exact(2).zip(take(4 * count * k)?.chunks_exact(4)).enumerate() {
+        for (i, (id, w)) in ids.as_chunks::<2>().0.iter().zip(take(4 * count * k)?.as_chunks::<4>().0.iter()).enumerate() {
             let e = usize::from(u16::from_le_bytes([id[0], id[1]]));
             let w = f32::from_le_bytes([w[0], w[1], w[2], w[3]]);
             out.seen.get_mut(e).ok_or_else(|| bad("expert id out of range"))?.push(((first + i / k) as u32, w));

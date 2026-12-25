@@ -29,10 +29,10 @@ impl LowBit {
 const LANES: usize = 16;
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let (ca, cb) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
-    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
+    let ((ca, ra), (cb, rb)) = (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
+    let tail: f32 = ra.iter().zip(rb).map(|(x, y)| x * y).sum();
     let mut s = [0.0f32; LANES];
-    for (x, y) in ca.zip(cb) {
+    for (x, y) in ca.iter().zip(cb) {
         for i in 0..LANES {
             s[i] += x[i] * y[i];
         }
@@ -316,7 +316,7 @@ mod tests {
         for kind in [LowBit::Q2K, LowBit::Q3K] {
             let mut out = vec![0u8; 4 * kind.block_bytes()];
             let back = quantize(kind, &w, &f, &mut out);
-            for (b, y) in out.chunks_exact(kind.block_bytes()).zip(back.chunks_exact(256)) {
+            for (b, y) in out.chunks_exact(kind.block_bytes()).zip(back.as_chunks::<256>().0.iter()) {
                 let half = |i: usize| f16_to_f32(u16::from_le_bytes([b[i], b[i + 1]]));
                 for (j, y) in y.iter().enumerate() {
                     let (g, at, l) = (j / 16, j / 128 * 32 + j % 32, j % 128 / 32 * 2);

@@ -32,9 +32,9 @@ fn source_row(t: u32, n: usize) -> io::Result<usize> {
 
 fn decode(t: u32, raw: &[u8], out: &mut [f32]) {
     match t {
-        0 => raw.chunks_exact(4).zip(out).for_each(|(c, o)| *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
-        1 => raw.chunks_exact(2).zip(out).for_each(|(c, o)| *o = f16_to_f32(u16::from_le_bytes([c[0], c[1]]))),
-        30 => raw.chunks_exact(2).zip(out).for_each(|(c, o)| *o = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)),
+        0 => raw.as_chunks::<4>().0.iter().zip(out).for_each(|(c, o)| *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+        1 => raw.as_chunks::<2>().0.iter().zip(out).for_each(|(c, o)| *o = f16_to_f32(u16::from_le_bytes([c[0], c[1]]))),
+        30 => raw.as_chunks::<2>().0.iter().zip(out).for_each(|(c, o)| *o = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)),
         _ => dequantize_row(KQuant::Q6K, raw, out),
     }
 }

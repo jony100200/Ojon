@@ -62,6 +62,6 @@ impl Grams {
         let &(_, n_in, off) = self.index.get(&Self::key(name)).ok_or_else(|| io::Error::other(format!("no grams for {name}")))?;
         let mut raw = vec![0u8; n_in * HB * 4];
         self.file.read_exact_at(&mut raw, off + (expert * n_in * HB * 4) as u64)?;
-        Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        Ok(raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
 }
