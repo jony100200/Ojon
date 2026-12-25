@@ -112,6 +112,8 @@ ojon w4a8-plan model.safetensors smaller.safetensors --profile wan --bits 4
 
 Use the matching run command and `--confirm` only after reviewing the plan. See the [user guide](USER_GUIDE.md) for exact commands, profiles and requirements.
 
+Platforms, output types and where the files run: [Compatibility](docs/COMPATIBILITY.md). Changes: [CHANGELOG](CHANGELOG.md). Security: [SECURITY](SECURITY.md).
+
 Build from source:
 
 ```sh
