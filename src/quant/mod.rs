@@ -11,6 +11,7 @@ pub mod kld;
 pub mod kquant;
 pub mod packed;
 pub mod ple;
+pub mod pooled;
 pub mod ppl;
 pub mod quant_compare;
 pub mod quant_parity;
