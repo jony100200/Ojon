@@ -13,6 +13,7 @@ pub mod kquant;
 pub mod grams;
 pub mod ldlq_grid;
 pub mod packed;
+pub mod pio;
 pub mod ple;
 pub mod pooled;
 pub mod ppl;

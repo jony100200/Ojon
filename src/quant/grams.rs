@@ -3,10 +3,10 @@
 //! i32 n_expert, i32 n_in, i32 HB, i64 count[n_expert], f32 H[n_expert][n_in/HB][HB][HB].
 
 use super::ldlq_grid::HB;
+use super::pio::read_exact_at;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 pub struct Grams {
@@ -53,7 +53,7 @@ impl Grams {
     pub fn samples(&self, name: &str, expert: usize) -> io::Result<u64> {
         let &(ne, _, off) = self.index.get(&Self::key(name)).ok_or_else(|| io::Error::other(format!("no grams for {name}")))?;
         let mut b = [0u8; 8];
-        self.file.read_exact_at(&mut b, off - 8 * ne as u64 + 8 * expert as u64)?;
+        read_exact_at(&self.file, &mut b, off - 8 * ne as u64 + 8 * expert as u64)?;
         Ok(i64::from_le_bytes(b).max(0) as u64)
     }
 
@@ -61,7 +61,7 @@ impl Grams {
     pub fn read(&self, name: &str, expert: usize) -> io::Result<Vec<f32>> {
         let &(_, n_in, off) = self.index.get(&Self::key(name)).ok_or_else(|| io::Error::other(format!("no grams for {name}")))?;
         let mut raw = vec![0u8; n_in * HB * 4];
-        self.file.read_exact_at(&mut raw, off + (expert * n_in * HB * 4) as u64)?;
+        read_exact_at(&self.file, &mut raw, off + (expert * n_in * HB * 4) as u64)?;
         Ok(raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
 }

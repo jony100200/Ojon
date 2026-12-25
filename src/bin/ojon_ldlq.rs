@@ -11,11 +11,11 @@ use ojon_backend::gguf::{inspect_gguf, inspect_gguf_tensors};
 use ojon_backend::quant::kquant::{dequantize_row, f16_to_f32, KQuant, QK_K};
 use ojon_backend::quant::ldlq_grid::{align_to_reference, reround, Grid};
 use ojon_backend::quant::grams::Grams;
+use ojon_backend::quant::pio::{read_exact_at, write_all_at};
 use ojon_backend::quant::ldlq_grid::HB;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -100,7 +100,7 @@ fn run() -> io::Result<()> {
                             let nr = r1 - r0;
                             let row0 = e * rows + r0;
                             let mut raw = vec![0u8; nr * s_row];
-                            sf.read_exact_at(&mut raw, s_base + s.relative_offset + (row0 * s_row) as u64)?;
+                            read_exact_at(&sf, &mut raw, s_base + s.relative_offset + (row0 * s_row) as u64)?;
                             let mut w = vec![0.0f32; nr * n_in];
                             let h = if feedback { Some(g.read(&t.name, e)?) } else { None };
                             for r in 0..nr {
@@ -108,7 +108,7 @@ fn run() -> io::Result<()> {
                             }
                             let mut q = vec![0u8; nr * d_row];
                             let at = d_base + t.relative_offset + (row0 * d_row) as u64;
-                            df.read_exact_at(&mut q, at)?;
+                            read_exact_at(&df, &mut q, at)?;
                             // too few samples (e.g. the last layer and output head only see the final token) cannot pin the solve down
                             let enough = |c: &Grams| c.shape(&t.name).is_some() && c.samples(&t.name, e).map(|n| n >= 4 * HB as u64).unwrap_or(false);
                             if let (Some(c), Some(h)) = (cross.as_ref().filter(|c| enough(c)), h.as_deref()) {
@@ -116,7 +116,7 @@ fn run() -> io::Result<()> {
                                 aligned.fetch_add(1, Ordering::Relaxed);
                             }
                             reround(grid, &w, nr, n_in, h.as_deref(), &mut q);
-                            df.write_all_at(&q, at)?;
+                            write_all_at(&df, &q, at)?;
                         }
                     })
                 })
