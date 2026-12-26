@@ -76,6 +76,10 @@ pub struct Encoder<'a> {
     next: Vec<(f32, u16)>,
     /// Cost above, parent and symbol below: sorts like the cost.
     candidates: Vec<u64>,
+    /// Generation stamp and slot index per surviving suffix for O(1) clearing.
+    seen_gen: Vec<u32>,
+    seen_slot: Vec<u16>,
+    generation: u32,
     /// Parent and symbol of every kept path, `beam` for each number.
     trace: Vec<(u8, u8)>,
 }
@@ -85,6 +89,7 @@ impl<'a> Encoder<'a> {
     pub fn new(layout: Layout, levels: &'a [f32], beam: usize) -> Self {
         let beam = beam.clamp(1, 256);
         let trace = vec![(0, 0); beam * layout.columns];
+        let suffixes = 1usize << (16 - layout.bits);
         Self {
             layout,
             levels,
@@ -92,23 +97,20 @@ impl<'a> Encoder<'a> {
             paths: Vec::new(),
             next: Vec::new(),
             candidates: Vec::new(),
+            seen_gen: vec![0; suffixes],
+            seen_slot: vec![0; suffixes],
+            generation: 0,
             trace,
         }
     }
 
-    pub fn encode(&mut self, row: &[f32], record: &mut [u8]) {
+    fn write_best(&self, row_len: usize, record: &mut [u8]) {
         record.fill(0);
-        let energy: f32 = row.iter().map(|v| v * v).sum();
-        if energy == 0.0 || !energy.is_finite() {
-            return;
-        }
-        let size = (energy / row.len() as f32 / POWER).sqrt() / SHORTER;
-        self.search(row, size);
+        let (bits, head) = (self.layout.bits as usize, self.layout.head());
         let best =
             (0..self.paths.len()).min_by(|&a, &b| self.paths[a].0.total_cmp(&self.paths[b].0));
-        let (bits, head) = (self.layout.bits as usize, self.layout.head());
         let mut path = best.unwrap_or(0);
-        for at in (0..row.len()).rev() {
+        for at in (0..row_len).rev() {
             let (parent, symbol) = self.trace[at * self.beam + path];
             path = parent.into();
             let (byte, shifted) = (head + at * bits / 8, u16::from(symbol) << (at * bits % 8));
@@ -117,29 +119,90 @@ impl<'a> Encoder<'a> {
                 record[byte + 1] |= (shifted >> 8) as u8;
             }
         }
+    }
+
+    /// Computes `(dot(row, y), dot(y, y))` for the unit-scale trellis stream in `record`.
+    fn moments(&self, row: &[f32], record: &[u8]) -> (f64, f64) {
+        let (bits, head) = (self.layout.bits as usize, self.layout.head());
+        let (mut state, mask) = (0u16, (1u16 << bits) - 1);
+        let symbols = &record[head..];
+        let (mut xy, mut yy) = (0.0f64, 0.0f64);
+        for (at, &target) in row.iter().enumerate() {
+            let bit = at * bits;
+            let low = u16::from(symbols[bit / 8]);
+            let high = symbols.get(bit / 8 + 1).map_or(0, |&b| u16::from(b));
+            state = state << bits | (low | high << 8) >> (bit % 8) & mask;
+            let y = f64::from(self.levels[usize::from(state)]);
+            xy += f64::from(target) * y;
+            yy += y * y;
+        }
+        (xy, yy)
+    }
+
+    pub fn encode(&mut self, row: &[f32], record: &mut [u8]) {
+        record.fill(0);
+        let energy: f64 = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        if energy == 0.0 || !energy.is_finite() {
+            return;
+        }
+        let size = (energy / row.len() as f64 / f64::from(POWER)).sqrt() as f32 / SHORTER;
+        self.search(row, size);
+        self.write_best(row.len(), record);
         if self.layout.scaled {
-            let mut plain = [0.0; LONGEST];
-            record[..4].copy_from_slice(&1f32.to_le_bytes());
-            decode(self.layout, self.levels, record, &mut plain[..row.len()]);
-            let own: f32 = plain.iter().map(|v| v * v).sum();
-            record[..4]
-                .copy_from_slice(&(energy / own.max(f32::MIN_POSITIVE)).sqrt().to_le_bytes());
+            let (best_xy, mut best_yy) = self.moments(row, record);
+            let best_cos = best_xy / best_yy.max(f64::MIN_POSITIVE).sqrt();
+            let gain = (best_xy / best_yy.max(f64::MIN_POSITIVE)) as f32;
+            if gain.is_finite() && gain > 0.0 && (gain - size).abs() > size * 1e-4 {
+                let mut alt = [0u8; 4 + LONGEST / 2];
+                let alt = &mut alt[..record.len()];
+                self.search(row, gain);
+                self.write_best(row.len(), alt);
+                let (xy, yy) = self.moments(row, alt);
+                let cos = xy / yy.max(f64::MIN_POSITIVE).sqrt();
+                if cos > best_cos {
+                    record.copy_from_slice(alt);
+                    best_yy = yy;
+                }
+            }
+            let scale = (energy / best_yy.max(f64::MIN_POSITIVE)).sqrt() as f32;
+            record[..4].copy_from_slice(&scale.to_le_bytes());
         }
     }
 
     fn search(&mut self, row: &[f32], size: f32) {
         let (bits, symbols) = (self.layout.bits, 1usize << self.layout.bits);
+        let suffix_mask = (self.seen_gen.len() - 1) as u16;
         self.paths.clear();
         self.paths.push((0.0, 0));
         for (value, trace) in row.iter().zip(self.trace.chunks_mut(self.beam)) {
             let value = value / size;
             self.candidates.clear();
+            self.generation = self.generation.wrapping_add(1);
+            if self.generation == 0 {
+                self.seen_gen.fill(0);
+                self.generation = 1;
+            }
+            let generation = self.generation;
             for (parent, &(cost, state)) in self.paths.iter().enumerate() {
                 let first = usize::from(state << bits);
                 for (symbol, level) in self.levels[first..first + symbols].iter().enumerate() {
                     let cost = cost + (level - value) * (level - value);
-                    self.candidates
-                        .push(u64::from(cost.to_bits()) << 32 | (parent * symbols + symbol) as u64);
+                    let suffix = (first + symbol) & usize::from(suffix_mask);
+                    let packed =
+                        u64::from(cost.to_bits()) << 32 | (parent * symbols + symbol) as u64;
+                    if self.seen_gen[suffix] == generation {
+                        let slot = usize::from(self.seen_slot[suffix]);
+                        if f32::from_bits((packed >> 32) as u32)
+                            .total_cmp(&f32::from_bits((self.candidates[slot] >> 32) as u32))
+                            .is_lt()
+                        {
+                            self.candidates[slot] = packed;
+                        }
+                    } else {
+                        self.seen_gen[suffix] = generation;
+                        self.seen_slot[suffix] = self.candidates.len() as u16;
+                        self.candidates.push(packed);
+                    }
                 }
             }
             if self.candidates.len() > self.beam {
