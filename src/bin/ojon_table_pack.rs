@@ -31,6 +31,7 @@ fn bad(m: impl Into<String>) -> io::Error {
 enum Source {
     Q5_0,
     Q5_1,
+    Q8_0,
     Iq4Nl,
 }
 
@@ -39,6 +40,7 @@ impl Source {
         Some(match id {
             6 => Self::Q5_0,
             7 => Self::Q5_1,
+            8 => Self::Q8_0,
             20 => Self::Iq4Nl,
             _ => return None,
         })
@@ -48,6 +50,7 @@ impl Source {
         match self {
             Self::Q5_0 => 22,
             Self::Q5_1 => 24,
+            Self::Q8_0 => 34,
             Self::Iq4Nl => 18,
         }
     }
@@ -60,6 +63,12 @@ impl Source {
         {
             let scale = half(b, 0);
             let (offset, high, low) = match self {
+                Self::Q8_0 => {
+                    for (out, &code) in out.iter_mut().zip(&b[2..]) {
+                        *out = scale * f32::from(code as i8);
+                    }
+                    continue;
+                }
                 Self::Q5_0 => (-16.0 * scale, Some(2), 6),
                 Self::Q5_1 => (half(b, 2), Some(4), 8),
                 Self::Iq4Nl => (0.0, None, 2),
