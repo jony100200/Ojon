@@ -6,7 +6,7 @@
 //! --plain re-rounds without feedback (the control; it reproduces the stock file).
 //! --cross FILE: GPTAQ alignment first (W' = W·C·H⁻¹, cross terms from ks_gram -mt; GRAMS must then be the same paired
 //!   run's H of the compressed model's own inputs), then LDLQ rounding of W'. Tensors without cross terms get plain LDLQ.
-//! Source tensors may be F32, F16, BF16 or Q6_K. grams.bin comes from ks_gram.
+//! Source tensors may be F32, F16, BF16, Q8_0 or Q6_K. grams.bin comes from ks_gram.
 use ojon_backend::gguf::{inspect_gguf, inspect_gguf_tensors};
 use ojon_backend::quant::kquant::{dequantize_row, f16_to_f32, KQuant, QK_K};
 use ojon_backend::quant::ldlq_grid::{align_to_reference, reround, Grid};
@@ -25,8 +25,9 @@ fn source_row(t: u32, n: usize) -> io::Result<usize> {
     Ok(match t {
         0 => 4 * n,
         1 | 30 => 2 * n,
+        8 => n / 32 * 34, // Q8_0: per 32 values one f16 scale + 32 i8
         14 => KQuant::Q6K.row_bytes(n),
-        _ => return Err(io::Error::other(format!("source type {t} not supported (F32/F16/BF16/Q6_K)"))),
+        _ => return Err(io::Error::other(format!("source type {t} not supported (F32/F16/BF16/Q8_0/Q6_K)"))),
     })
 }
 
@@ -35,6 +36,10 @@ fn decode(t: u32, raw: &[u8], out: &mut [f32]) {
         0 => raw.as_chunks::<4>().0.iter().zip(out).for_each(|(c, o)| *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
         1 => raw.as_chunks::<2>().0.iter().zip(out).for_each(|(c, o)| *o = f16_to_f32(u16::from_le_bytes([c[0], c[1]]))),
         30 => raw.as_chunks::<2>().0.iter().zip(out).for_each(|(c, o)| *o = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)),
+        8 => raw.as_chunks::<34>().0.iter().zip(out.chunks_mut(32)).for_each(|(b, o)| {
+            let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+            o.iter_mut().zip(&b[2..]).for_each(|(v, &q)| *v = d * (q as i8) as f32);
+        }),
         _ => dequantize_row(KQuant::Q6K, raw, out),
     }
 }

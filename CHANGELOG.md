@@ -11,6 +11,15 @@ All notable changes to Ojon. Dates are release dates; sizes and scores in exampl
   statistics are blended with the layer's shared estimate, with full-width error feedback. Q2_K and Q3_K.
 - **Expert pruning** (`ojon_expert_prune`): keeps the most-used experts per layer from a routing trace.
 - Shared reader for input-statistics files.
+- **Statistics from a raw MoE capture** (`ojon_grams_from_capture`): turns per-layer records of expert inputs, chosen
+  experts and routing weights into input statistics for `ojon_ldlq`, plus per-expert routing counts
+  (`ojon.routing_counts.v1`) for allocating bits by use.
+- **Vocabulary extension for one script** (`ojon_vocab_extend`): adds a donor model's merge chain for a script
+  (for example Bengali) to a byte-level BPE GGUF without changing any existing token id; new embedding and output
+  rows start as the mean of the pieces they replace.
+- **Swap a tensor from another GGUF** (`ojon gguf-swap-tensor`): takes one tensor's type, shape and payload from a
+  donor file, streamed from disk, and keeps everything else byte for byte. Useful for trying another embedding table.
+- `ojon_ldlq` reads Q8_0 sources.
 ### Experimental
 - Output-aware alignment before rounding (`ojon_ldlq --cross`). Not recommended yet: the layer-by-layer version is still to come.
 ### Since 0.3.0 (already on main)

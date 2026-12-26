@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use ojon_backend::quant::kquant::f16_to_f32;
 
 type Res<T> = Result<T, String>;
 
@@ -195,24 +196,6 @@ fn from_f32(v: &[f32], ty: u32) -> Vec<u8> {
             (((b + 0x7FFF + ((b >> 16) & 1)) >> 16) as u16).to_le_bytes() // round to nearest even
         }).collect(),
     }
-}
-fn f16_to_f32(h: u16) -> f32 {
-    let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as u32, (h & 0x3ff) as u32);
-    let bits = match e {
-        0 if m == 0 => s << 31,
-        0 => {
-            let mut e2 = 127 - 15 + 1;
-            let mut m2 = m;
-            while m2 & 0x400 == 0 {
-                m2 <<= 1;
-                e2 -= 1;
-            }
-            (s << 31) | ((e2 as u32) << 23) | ((m2 & 0x3ff) << 13)
-        }
-        31 => (s << 31) | 0x7f80_0000 | (m << 13),
-        _ => (s << 31) | ((e + 127 - 15) << 23) | (m << 13),
-    };
-    f32::from_bits(bits)
 }
 fn f32_to_f16(x: f32) -> u16 {
     let b = x.to_bits();

@@ -5,7 +5,7 @@
 
 use crate::cli::common::{invalid, next_argument};
 use ojon_backend::quant::gguf_norms::{plan, restore, verify};
-use ojon_backend::quant::gguf_rewrite::{rewrite, string_kv, Edits};
+use ojon_backend::quant::gguf_rewrite::{donor_tensor, rewrite, string_kv, Edits};
 use serde_json::json;
 use std::ffi::OsString;
 use std::fs;
@@ -53,6 +53,22 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
             }
             let bytes = rewrite(&src, &out, &edits)?;
             println!("{}", json!({"output": out, "output_bytes": bytes, "keys_set": edits.kvs.iter().map(|k| &k.key).collect::<Vec<_>>()}));
+            Ok(true)
+        }
+        "gguf-swap-tensor" => {
+            // gguf-swap-tensor SRC DONOR OUT NAME [--confirm]: NAME (type, dims, payload) taken from DONOR, streamed.
+            let (src, donor, out) = (path(&mut args, "source GGUF")?, path(&mut args, "donor GGUF")?, path(&mut args, "output GGUF")?);
+            let (names, confirm) = rest(args)?;
+            let mut edits = Edits::default();
+            for n in &names {
+                edits.tensors_from.insert(n.clone(), donor_tensor(&donor, n)?);
+            }
+            if names.is_empty() || !confirm {
+                println!("{}", json!({"source": src, "donor": donor, "output": out, "swap": names, "run": "add --confirm to write"}));
+                return Ok(true);
+            }
+            let bytes = rewrite(&src, &out, &edits)?;
+            println!("{}", json!({"output": out, "output_bytes": bytes, "swapped": names}));
             Ok(true)
         }
         "gguf-restore-norms" => {

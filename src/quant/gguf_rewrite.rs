@@ -7,7 +7,7 @@ use crate::models::gguf::inspect_gguf;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const GGUF_STRING: u32 = 8;
 const GGUF_ARRAY: u32 = 9;
@@ -127,6 +127,15 @@ pub struct Edits {
     pub kvs: Vec<Kv>,
     /// tensor name -> (new ggml type, new payload bytes)
     pub tensors: HashMap<String, (u32, Vec<u8>)>,
+    /// tensor name -> the same-named tensor of another GGUF (its type, dims and payload), streamed from disk.
+    pub tensors_from: HashMap<String, (PathBuf, TensorInfo, u64)>,
+}
+
+/// Payload of `name` from `donor` (type, dims, data offset, span) for `Edits::tensors_from`.
+pub fn donor_tensor(donor: &Path, name: &str) -> io::Result<(PathBuf, TensorInfo, u64)> {
+    let l = read_layout(donor)?;
+    let t = l.tensors.into_iter().find(|t| t.name == name).ok_or_else(|| invalid(format!("{} has no tensor {name}", donor.display())))?;
+    Ok((donor.to_path_buf(), t, l.data_offset))
 }
 
 fn align(n: u64, a: u64) -> u64 {
@@ -139,7 +148,7 @@ pub fn rewrite(src: &Path, out: &Path, edits: &Edits) -> io::Result<u64> {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} exists", out.display())));
     }
     let layout = read_layout(src)?;
-    if let Some(missing) = edits.tensors.keys().find(|n| !layout.tensors.iter().any(|t| &&t.name == n)) {
+    if let Some(missing) = edits.tensors.keys().chain(edits.tensors_from.keys()).find(|n| !layout.tensors.iter().any(|t| &&t.name == n)) {
         return Err(invalid(format!("no tensor named {missing}")));
     }
     let mut kvs: Vec<&Kv> = layout.kvs.iter().collect();
@@ -162,16 +171,19 @@ pub fn rewrite(src: &Path, out: &Path, edits: &Edits) -> io::Result<u64> {
     let mut cursor = 0u64;
     let mut placed = Vec::with_capacity(layout.tensors.len());
     for t in &layout.tensors {
-        let (ty, size) = match edits.tensors.get(&t.name) {
-            Some((ty, bytes)) => (*ty, bytes.len() as u64),
-            None => (t.ggml_type, t.span),
+        let donor = edits.tensors_from.get(&t.name).map(|(_, d, _)| d);
+        let (ty, size) = match (edits.tensors.get(&t.name), donor) {
+            (Some((ty, bytes)), _) => (*ty, bytes.len() as u64),
+            (None, Some(d)) => (d.ggml_type, d.span),
+            (None, None) => (t.ggml_type, t.span),
         };
+        let dims = donor.map_or(&t.dims, |d| &d.dims);
         let off = align(cursor, a);
         cursor = off + size;
         head.extend((t.name.len() as u64).to_le_bytes());
         head.extend(t.name.as_bytes());
-        head.extend((t.dims.len() as u32).to_le_bytes());
-        t.dims.iter().for_each(|d| head.extend(d.to_le_bytes()));
+        head.extend((dims.len() as u32).to_le_bytes());
+        dims.iter().for_each(|d| head.extend(d.to_le_bytes()));
         head.extend(ty.to_le_bytes());
         head.extend(off.to_le_bytes());
         placed.push(off);
@@ -188,6 +200,15 @@ pub fn rewrite(src: &Path, out: &Path, edits: &Edits) -> io::Result<u64> {
             Some((_, bytes)) => {
                 w.write_all(bytes)?;
                 written = off + bytes.len() as u64;
+            }
+            None if edits.tensors_from.contains_key(&t.name) => {
+                let (path, d, data_offset) = &edits.tensors_from[&t.name];
+                let mut f = File::open(path)?;
+                f.seek(SeekFrom::Start(data_offset + d.offset))?;
+                if io::copy(&mut (&mut f).take(d.span), &mut w)? != d.span {
+                    return Err(invalid(format!("short read of {} from {}", t.name, path.display())));
+                }
+                written = off + d.span;
             }
             None => {
                 r.seek(SeekFrom::Start(layout.data_offset + t.offset))?;
@@ -255,6 +276,40 @@ mod tests {
         assert_eq!(&data[at(&l.tensors[0])..at(&l.tensors[0]) + 4], &0f32.to_le_bytes());
         assert_eq!(&data[at(&l.tensors[1])..at(&l.tensors[1]) + 4], &9f32.to_le_bytes());
         assert!(rewrite(&src, &out, &edits).is_err(), "never overwrites");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn swap_takes_type_dims_and_payload_from_donor() {
+        let dir = std::env::temp_dir().join(format!("ojon_gguf_swap_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (src, donor, out) = (dir.join("in.gguf"), dir.join("donor.gguf"), dir.join("out.gguf"));
+        tiny_gguf(&src);
+        // donor: same names, but "a" holds 16 F16 values (a different type, dims and size)
+        let mut h = b"GGUF".to_vec();
+        h.extend(3u32.to_le_bytes());
+        h.extend(1u64.to_le_bytes());
+        h.extend(0u64.to_le_bytes());
+        h.extend(1u64.to_le_bytes());
+        h.extend(b"a");
+        h.extend(2u32.to_le_bytes());
+        h.extend(4u64.to_le_bytes());
+        h.extend(4u64.to_le_bytes());
+        h.extend(1u32.to_le_bytes());
+        h.extend(0u64.to_le_bytes());
+        h.resize(align(h.len() as u64, 32) as usize, 0);
+        h.extend((0..16u16).flat_map(|v| (0x3c00 + v).to_le_bytes()));
+        fs::write(&donor, h).unwrap();
+        let mut edits = Edits::default();
+        edits.tensors_from.insert("a".into(), donor_tensor(&donor, "a").unwrap());
+        rewrite(&src, &out, &edits).unwrap();
+        let l = read_layout(&out).unwrap();
+        assert_eq!((l.tensors[0].ggml_type, l.tensors[0].dims.clone()), (1, vec![4, 4]));
+        assert_eq!(l.tensors[1].dims, vec![8]);
+        let data = fs::read(&out).unwrap();
+        let at = |t: &TensorInfo| (l.data_offset + t.offset) as usize;
+        assert_eq!(&data[at(&l.tensors[0])..at(&l.tensors[0]) + 4], &[0x00, 0x3c, 0x01, 0x3c]);
+        assert_eq!(&data[at(&l.tensors[1])..at(&l.tensors[1]) + 4], &8f32.to_le_bytes(), "untouched tensor copied");
         fs::remove_dir_all(&dir).unwrap();
     }
 
