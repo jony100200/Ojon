@@ -231,7 +231,10 @@ impl EvalSession {
             "max_tokens": tokens,
             "temperature": 0.0,
             "seed": 42,
-            "stream": false
+            "stream": false,
+            // Newer chat templates (Qwen3.5+) ignore the "/no_think" soft switch and only honour this flag;
+            // templates without the variable ignore it.
+            "chat_template_kwargs": {"enable_thinking": false}
         });
         if let Ok(encoded) = serde_json::to_vec(&chat_req) {
             if let Ok((200, response)) = call(

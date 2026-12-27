@@ -72,7 +72,7 @@ fn safe_target(name: &str) -> bool {
             .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
         && matches!(
             parts.next(),
-            Some("attn_output" | "ffn_down" | "ffn_down_shexp")
+            Some("attn_output" | "ssm_out" | "ffn_down" | "ffn_down_shexp")
         )
         && matches!(parts.next(), Some("weight"))
         && parts.next().is_none()

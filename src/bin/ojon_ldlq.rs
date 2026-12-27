@@ -6,7 +6,7 @@
 //! --plain re-rounds without feedback (the control; it reproduces the stock file).
 //! --cross FILE: GPTAQ alignment first (W' = W·C·H⁻¹, cross terms from ks_gram -mt; GRAMS must then be the same paired
 //!   run's H of the compressed model's own inputs), then LDLQ rounding of W'. Tensors without cross terms get plain LDLQ.
-//! Source tensors may be F32, F16, BF16, Q8_0 or Q6_K. grams.bin comes from ks_gram.
+//! Source tensors may be F32, F16, BF16, Q8_0, NVFP4 or Q6_K. grams.bin comes from ks_gram.
 use ojon_backend::gguf::{inspect_gguf, inspect_gguf_tensors};
 use ojon_backend::quant::kquant::{dequantize_row, f16_to_f32, KQuant, QK_K};
 use ojon_backend::quant::ldlq_grid::{align_to_reference, reround, Grid};
@@ -20,14 +20,28 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// FP4 E2M1 values as ggml stores them (kvalues_fp4).
+const E2M1: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Unsigned E4M3 block scale of NVFP4, decoded as ggml does (0 and 0x7F mean zero; the result is halved).
+fn ue4m3(x: u8) -> f32 {
+    if x == 0 || x == 0x7F {
+        return 0.0;
+    }
+    let (e, m) = (((x >> 3) & 15) as i32, (x & 7) as f32);
+    let raw = if e == 0 { m * 2f32.powi(-9) } else { (1.0 + m / 8.0) * 2f32.powi(e - 7) };
+    raw * 0.5
+}
+
 /// Bytes of one source row of `n` values, and its decoder.
 fn source_row(t: u32, n: usize) -> io::Result<usize> {
     Ok(match t {
         0 => 4 * n,
         1 | 30 => 2 * n,
         8 => n / 32 * 34, // Q8_0: per 32 values one f16 scale + 32 i8
+        40 => n / 64 * 36, // NVFP4: per 64 values four UE4M3 scales + 32 bytes of E2M1 pairs
         14 => KQuant::Q6K.row_bytes(n),
-        _ => return Err(io::Error::other(format!("source type {t} not supported (F32/F16/BF16/Q8_0/Q6_K)"))),
+        _ => return Err(io::Error::other(format!("source type {t} not supported (F32/F16/BF16/Q8_0/NVFP4/Q6_K)"))),
     })
 }
 
@@ -39,6 +53,15 @@ fn decode(t: u32, raw: &[u8], out: &mut [f32]) {
         8 => raw.as_chunks::<34>().0.iter().zip(out.chunks_mut(32)).for_each(|(b, o)| {
             let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
             o.iter_mut().zip(&b[2..]).for_each(|(v, &q)| *v = d * (q as i8) as f32);
+        }),
+        40 => raw.as_chunks::<36>().0.iter().zip(out.chunks_mut(64)).for_each(|(b, o)| {
+            for (s, sub) in o.chunks_mut(16).enumerate() {
+                let d = ue4m3(b[s]);
+                for (j, &q) in b[4 + s * 8..4 + s * 8 + 8].iter().enumerate() {
+                    sub[j] = E2M1[(q & 15) as usize] as f32 * d;
+                    sub[j + 8] = E2M1[(q >> 4) as usize] as f32 * d;
+                }
+            }
         }),
         _ => dequantize_row(KQuant::Q6K, raw, out),
     }
@@ -147,5 +170,27 @@ fn main() -> ExitCode {
             eprintln!("ojon_ldlq: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvfp4_decodes_like_ggml() {
+        // one block: scales 0x38 (2^0 * 1.0 * 0.5 = 0.5), 0x40 (2^1 * 0.5 = 1.0), 0, 0x39 ((1 + 1/8) * 0.5); codes 0..15 repeating
+        let mut b = [0u8; 36];
+        b[..4].copy_from_slice(&[0x38, 0x40, 0x00, 0x39]);
+        for (i, q) in b[4..].iter_mut().enumerate() {
+            *q = (i as u8 % 16) | ((15 - i as u8 % 16) << 4);
+        }
+        let mut out = [0f32; 64];
+        decode(40, &b, &mut out);
+        assert_eq!(out[0], 0.0); // low nibble 0
+        assert_eq!(out[8], -12.0 * 0.5); // high nibble 15 → -12, sub-block 0 scale 0.5
+        assert_eq!(out[16 + 5], -6.0); // sub-block 1, byte 13, low nibble 13 → -6, scale 1.0
+        assert!(out[32..48].iter().all(|v| *v == 0.0), "zero scale gives zeros");
+        assert_eq!(out[48 + 1], -0.5625); // sub-block 3, byte 25, low nibble 9 → -1, scale 1.125 * 0.5
     }
 }

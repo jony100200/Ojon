@@ -116,6 +116,7 @@ pub use compressed_edit::{
 };
 pub use cvector_import::{
     rank_control_vector_blocks, recipe_from_control_vector, recipe_from_control_vector_with_options,
+    recipe_from_control_vector_writers, writer_map,
 };
 pub use diffusion::{
     discover_diffusion, inspect_diffusion_recipe, plan_diffusion, run_diffusion, DiffusionEngine,

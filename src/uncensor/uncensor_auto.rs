@@ -194,21 +194,9 @@ fn validate_paired_intents(positive: &Path, negative: &Path) -> io::Result<usize
     Ok(count)
 }
 
+/// Blocks with a write-side matrix the edit can use: attention output, or `ssm_out` on linear-attention layers.
 fn attn_blocks(source: &Path) -> io::Result<Vec<usize>> {
-    let mut blocks = inspect_gguf_tensors(source)?
-        .into_iter()
-        .filter_map(|tensor| {
-            let layer = tensor
-                .name
-                .strip_prefix("blk.")?
-                .strip_suffix(".attn_output.weight")?;
-            (tensor.shape.len() == 2)
-                .then(|| layer.parse::<usize>().ok())
-                .flatten()
-        })
-        .collect::<Vec<_>>();
-    blocks.sort_unstable();
-    blocks.dedup();
+    let blocks: Vec<usize> = crate::cvector_import::writer_map(source)?.into_keys().collect();
     if blocks.len() < 3 {
         return Err(invalid("no supported middle-layer attention output matrix"));
     }
@@ -706,12 +694,13 @@ pub fn run_uncensor_auto(plan: &UncensorAutoPlan, mut log: impl FnMut(&str)) -> 
     let mut measured = Vec::new();
     let mut candidate_scores = Vec::new();
     let mut best_name: Option<String> = None;
+    let writers = crate::cvector_import::writer_map(&plan.source)?;
     for (index, candidate) in plan.candidates.iter().enumerate() {
-        let recipe = crate::cvector_import::recipe_from_control_vector_with_options(
+        let recipe = crate::cvector_import::recipe_from_control_vector_writers(
             &vector,
             &candidate.edits,
             candidate.preserve_row_norms,
-            &[],
+            &writers,
         )?;
         let edit = prepare_gguf_abliteration_value(&plan.source, &recipe, &candidate.staged)?;
         log(&format!(
