@@ -4,6 +4,7 @@ pub mod ara;
 pub mod autoround;
 pub mod calibration;
 pub mod conditional_memory;
+pub mod row_trellis;
 pub mod corpus;
 pub mod embed_parity;
 pub mod exl3;
