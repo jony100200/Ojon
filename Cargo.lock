@@ -2959,12 +2959,12 @@ dependencies = [
 [[package]]
 name = "ui-core"
 version = "0.1.0"
-source = "git+https://github.com/jony100200/Kathamo?rev=d96108fb304afd63c0b32b79731829bcf04d3459#d96108fb304afd63c0b32b79731829bcf04d3459"
+source = "git+https://github.com/jony100200/Kathamo?rev=dd6b9c121ff0dbf644004d965c8c5f5ee0717a20#dd6b9c121ff0dbf644004d965c8c5f5ee0717a20"
 
 [[package]]
 name = "ui-platform"
 version = "0.1.0"
-source = "git+https://github.com/jony100200/Kathamo?rev=d96108fb304afd63c0b32b79731829bcf04d3459#d96108fb304afd63c0b32b79731829bcf04d3459"
+source = "git+https://github.com/jony100200/Kathamo?rev=dd6b9c121ff0dbf644004d965c8c5f5ee0717a20#dd6b9c121ff0dbf644004d965c8c5f5ee0717a20"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -2975,10 +2975,11 @@ dependencies = [
 [[package]]
 name = "ui-render"
 version = "0.1.0"
-source = "git+https://github.com/jony100200/Kathamo?rev=d96108fb304afd63c0b32b79731829bcf04d3459#d96108fb304afd63c0b32b79731829bcf04d3459"
+source = "git+https://github.com/jony100200/Kathamo?rev=dd6b9c121ff0dbf644004d965c8c5f5ee0717a20#dd6b9c121ff0dbf644004d965c8c5f5ee0717a20"
 dependencies = [
  "ab_glyph",
  "bytemuck",
+ "kurbo",
  "pollster",
  "resvg",
  "rustybuzz",
@@ -2991,7 +2992,7 @@ dependencies = [
 [[package]]
 name = "ui-text"
 version = "0.1.0"
-source = "git+https://github.com/jony100200/Kathamo?rev=d96108fb304afd63c0b32b79731829bcf04d3459#d96108fb304afd63c0b32b79731829bcf04d3459"
+source = "git+https://github.com/jony100200/Kathamo?rev=dd6b9c121ff0dbf644004d965c8c5f5ee0717a20#dd6b9c121ff0dbf644004d965c8c5f5ee0717a20"
 dependencies = [
  "ui-core",
  "ui-themes",
@@ -3000,7 +3001,7 @@ dependencies = [
 [[package]]
 name = "ui-themes"
 version = "0.1.0"
-source = "git+https://github.com/jony100200/Kathamo?rev=d96108fb304afd63c0b32b79731829bcf04d3459#d96108fb304afd63c0b32b79731829bcf04d3459"
+source = "git+https://github.com/jony100200/Kathamo?rev=dd6b9c121ff0dbf644004d965c8c5f5ee0717a20#dd6b9c121ff0dbf644004d965c8c5f5ee0717a20"
 dependencies = [
  "ui-core",
 ]
@@ -3008,13 +3009,14 @@ dependencies = [
 [[package]]
 name = "ui-widgets"
 version = "0.1.0"
-source = "git+https://github.com/jony100200/Kathamo?rev=d96108fb304afd63c0b32b79731829bcf04d3459#d96108fb304afd63c0b32b79731829bcf04d3459"
+source = "git+https://github.com/jony100200/Kathamo?rev=dd6b9c121ff0dbf644004d965c8c5f5ee0717a20#dd6b9c121ff0dbf644004d965c8c5f5ee0717a20"
 dependencies = [
  "ui-core",
  "ui-platform",
  "ui-render",
  "ui-text",
  "ui-themes",
+ "unicode-segmentation",
 ]
 
 [[package]]

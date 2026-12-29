@@ -38,11 +38,11 @@ sha2 = "0.10"
 # Rust-only lazy inspection/reading of original Torch .pth/.pt weights.
 pytorch-reader = "0.22.1"
 # Pinned public Kathamo framework; optional so the CLI stays lean and independent.
-ui-core     = { git = "https://github.com/jony100200/Kathamo", rev = "d96108fb304afd63c0b32b79731829bcf04d3459", optional = true }
-ui-platform = { git = "https://github.com/jony100200/Kathamo", rev = "d96108fb304afd63c0b32b79731829bcf04d3459", optional = true }
-ui-render   = { git = "https://github.com/jony100200/Kathamo", rev = "d96108fb304afd63c0b32b79731829bcf04d3459", optional = true }
-ui-themes   = { git = "https://github.com/jony100200/Kathamo", rev = "d96108fb304afd63c0b32b79731829bcf04d3459", optional = true }
-ui-widgets  = { git = "https://github.com/jony100200/Kathamo", rev = "d96108fb304afd63c0b32b79731829bcf04d3459", optional = true }
+ui-core     = { git = "https://github.com/jony100200/Kathamo", rev = "dd6b9c121ff0dbf644004d965c8c5f5ee0717a20", optional = true }
+ui-platform = { git = "https://github.com/jony100200/Kathamo", rev = "dd6b9c121ff0dbf644004d965c8c5f5ee0717a20", optional = true }
+ui-render   = { git = "https://github.com/jony100200/Kathamo", rev = "dd6b9c121ff0dbf644004d965c8c5f5ee0717a20", optional = true }
+ui-themes   = { git = "https://github.com/jony100200/Kathamo", rev = "dd6b9c121ff0dbf644004d965c8c5f5ee0717a20", optional = true }
+ui-widgets  = { git = "https://github.com/jony100200/Kathamo", rev = "dd6b9c121ff0dbf644004d965c8c5f5ee0717a20", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", optional = true, features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory"] }

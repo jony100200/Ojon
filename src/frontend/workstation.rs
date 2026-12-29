@@ -3770,7 +3770,8 @@ impl Workstation {
                                 }
                             });
                         } else {
-                            col.glass_card(530.0, |card| {
+                            // Tall enough for all five tool rows and the action buttons.
+                            col.glass_card(680.0, |card| {
                                 card.heading("FIND YOUR INSTALLED TOOLS");
                                 card.label("Set an existing executable path, or use the official publisher link.");
                                 card.label("Paths and settings stay on your computer.");
@@ -4019,13 +4020,17 @@ impl Workstation {
                                     "Fastest   —  Highest measured decode throughput",
                                     "Maximum Quality  —  Highest retention (Q6_K / Q5_K_M spine)",
                                 ]);
-                                let rec_strategy = match *opt_goal {
-                                    1 => "Measured search (preset studio): every part from q8_0 down to iq2_s, kept as low as it goes with mean KLD +0.01 vs the original",
-                                    2 => "Measured search (preset balanced): smaller files decode faster; no separate speed preset yet",
-                                    3 => "Measured search (preset safest): q6_k base, floor q4_k, mean KLD budget +0.005",
-                                    _ => "Measured search (preset balanced): q5_k base, floor iq3_s, mean KLD budget +0.01; known model families reuse their stored recipe",
+                                // Two short lines at most: card labels do not wrap.
+                                let (rec_strategy, rec_note) = match *opt_goal {
+                                    1 => ("Measured search (preset studio): every part from q8_0 down to iq2_s,", Some("kept as low as it goes with mean KLD +0.01 vs the original")),
+                                    2 => ("Measured search (preset balanced): smaller files decode faster.", Some("There is no separate speed preset yet.")),
+                                    3 => ("Measured search (preset safest): q6_k base, floor q4_k, mean KLD budget +0.005", None),
+                                    _ => ("Measured search (preset balanced): q5_k base, floor iq3_s, mean KLD budget +0.01.", Some("Known model families reuse their stored recipe.")),
                                 };
                                 card.label(rec_strategy);
+                                if let Some(note) = rec_note {
+                                    card.label(note);
+                                }
                                 card.horizontal(36.0, |actions| {
                                     if !busy && actions.button("Optimise Model").clicked() {
                                         one_click_opt = true;
@@ -5566,6 +5571,26 @@ mod tests {
             data.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
         }
         let _ = std::fs::write(dir.join(format!("ojon_{name}.ppm")), data);
+    }
+
+    /// Every main screen draws without a model chosen; frames go to OJON_FRAME_DIR when set
+    /// (the screenshot set for release notes and the showcase).
+    #[test]
+    fn every_main_screen_draws() {
+        let mut ws = Workstation::new();
+        ws.modal = None;
+        ws.source.clear();
+        let out = std::env::var_os("OJON_FRAME_DIR").map(PathBuf::from);
+        for screen in look::Screen::ALL {
+            ws.scroll = 0.0;
+            ws.go_to(screen);
+            let cmds = ws.render(1500.0, 960.0);
+            assert!(!cmds.is_empty(), "{screen:?} draws something");
+            assert!(!ws.busy, "opening {screen:?} never starts a job");
+            if let Some(dir) = &out {
+                save_frame(&mut ws, dir, &format!("screen_{}", format!("{screen:?}").to_lowercase()));
+            }
+        }
     }
 
     /// Each extra Quantize method is reachable from its tab and draws its page.

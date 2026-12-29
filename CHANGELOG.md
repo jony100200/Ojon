@@ -29,6 +29,7 @@ All notable changes to Ojon. Dates are release dates; sizes and scores in exampl
   row-trellis word tables, tensor swap, vocabulary extension and expert pruning, each with the usual plan → approve →
   run flow, live log and an honest "quality not tested" result. The Windows package now ships these tools.
 - **Desktop: choice rows wrap** instead of hiding options that do not fit.
+- **Desktop: Kathamo updated** to the current framework (Performance and Visual Motion updates, buttons sized to their labels); Tools and Backends & Setup cards no longer spill text or buttons outside their frames; a test now draws every main screen.
 - **LLM evaluation turns thinking off on newer chat templates** (`enable_thinking=false` alongside `/no_think`), so
   Qwen3.5-class models answer instead of thinking until the token limit.
 ### Experimental
