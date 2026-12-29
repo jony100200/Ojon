@@ -109,13 +109,29 @@ fn pick_model_file() -> Option<PathBuf> {
     None
 }
 
+/// Text placed inside a single-quoted PowerShell string. PowerShell ends such a string at the
+/// ASCII quote and also at the curly quotes U+2018-U+201B, so a file named `a’; calc; ’.gguf`
+/// could otherwise run a command. Each quote is doubled, which PowerShell reads as one literal
+/// quote, so the name reaches the dialog unchanged.
+#[cfg(any(windows, test))]
+fn ps_single(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Pick any input file with a title and a Windows dialog filter.
 #[cfg(windows)]
 fn pick_any_file(title: &str, filter: &str) -> Option<PathBuf> {
     let script = format!(
         "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.OpenFileDialog; $f.Title = '{}'; $f.Filter = '{}'; if ($f.ShowDialog() -eq 'OK') {{ [Console]::Out.WriteLine($f.FileName) }}",
-        title.replace('\'', "''"),
-        filter.replace('\'', "''")
+        ps_single(title),
+        ps_single(filter)
     );
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-Sta", "-Command", &script])
@@ -146,7 +162,7 @@ fn pick_backend_file() -> Option<PathBuf> { None }
 
 #[cfg(windows)]
 fn pick_folder(description: &str) -> Option<PathBuf> {
-    let safe_desc = description.replace('\'', "");
+    let safe_desc = ps_single(description);
     let script = format!(
         "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = '{safe_desc}'; if ($f.ShowDialog() -eq 'OK') {{ [Console]::Out.WriteLine($f.SelectedPath) }}"
     );
@@ -169,11 +185,11 @@ fn pick_save_gguf(initial_path: &str) -> Option<PathBuf> {
     let dir = init
         .parent()
         .filter(|p| !p.as_os_str().is_empty() && p.exists())
-        .map(|p| p.to_string_lossy().replace('\'', "''"))
+        .map(|p| ps_single(&p.to_string_lossy()))
         .unwrap_or_default();
     let name = init
         .file_name()
-        .map(|n| n.to_string_lossy().replace('\'', "''"))
+        .map(|n| ps_single(&n.to_string_lossy()))
         .unwrap_or_else(|| "quantized-model.gguf".into());
     let script = format!(
         "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.SaveFileDialog; $f.Title = 'Save Quantized GGUF As'; $f.Filter = 'GGUF Models (*.gguf)|*.gguf|All Files (*.*)|*.*'; $f.FileName = '{name}'; if ('{dir}' -ne '') {{ $f.InitialDirectory = '{dir}' }}; if ($f.ShowDialog() -eq 'OK') {{ [Console]::Out.WriteLine($f.FileName) }}"
@@ -5571,6 +5587,14 @@ mod tests {
             data.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
         }
         let _ = std::fs::write(dir.join(format!("ojon_{name}.ppm")), data);
+    }
+
+    #[test]
+    fn powershell_text_cannot_end_its_string() {
+        assert_eq!(ps_single("Bob's model"), "Bob''s model");
+        assert_eq!(ps_single("a\u{2019}; calc; \u{2019}.gguf"), "a\u{2019}\u{2019}; calc; \u{2019}\u{2019}.gguf");
+        assert_eq!(ps_single("\u{2018}\u{201A}\u{201B}"), "\u{2018}\u{2018}\u{201A}\u{201A}\u{201B}\u{201B}");
+        assert_eq!(ps_single("plain"), "plain");
     }
 
     /// Every main screen draws without a model chosen; frames go to OJON_FRAME_DIR when set
