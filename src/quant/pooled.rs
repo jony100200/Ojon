@@ -253,6 +253,43 @@ pub fn quantize(kind: LowBit, w: &[f32], f: &Factor, out: &mut [u8]) -> Vec<f32>
     back
 }
 
+/// Round one row by itself: `heat` says how much each input column matters and nothing is known of how the inputs move
+/// together, so no error is carried on.
+pub fn quantize_alone(kind: LowBit, x: &[f32], heat: &[f32], out: &mut [u8]) {
+    out.fill(0);
+    let blocks = x.as_chunks::<QK_K>().0.iter().zip(heat.as_chunks::<QK_K>().0);
+    for ((x, heat), out) in blocks.zip(out.chunks_exact_mut(kind.block_bytes())) {
+        let (step, low) = fit_scales(kind, x, heat, out);
+        for (j, &x) in x.iter().enumerate() {
+            let (at, shift) = (j / 128 * 32 + j % 32, j % 128 / 32 * 2);
+            match kind {
+                LowBit::Q2K => {
+                    let q = level(x, s_or(step[j / 16]), low[j / 16], (0.0, 3.0));
+                    out[16 + at] |= (q as u8) << shift;
+                }
+                LowBit::Q3K => {
+                    let q = (level(x, s_or(step[j / 16]), 0.0, (-4.0, 3.0)) as i32 + 4) as u8;
+                    out[j % 32] |= (q >> 2) << (j / 32);
+                    out[32 + at] |= (q & 3) << shift;
+                }
+            }
+        }
+    }
+}
+
+/// The weights an engine reads back from Q3_K blocks.
+pub fn decode_q3k(data: &[u8], out: &mut [f32]) {
+    for (b, out) in data.as_chunks::<110>().0.iter().zip(out.as_chunks_mut::<QK_K>().0) {
+        let unit = f16_to_f32(u16::from_le_bytes([b[108], b[109]]));
+        for (j, out) in out.iter_mut().enumerate() {
+            let g = j / 16;
+            let l = (b[96 + g % 8] >> (4 * (g / 8)) & 15) | (b[104 + g % 4] >> (2 * (g / 4)) & 3) << 4;
+            let q = (b[32 + j / 128 * 32 + j % 32] >> (j % 128 / 32 * 2) & 3) | (b[j % 32] >> (j / 32) & 1) << 2;
+            *out = unit * (i32::from(l) - 32) as f32 * (i32::from(q) - 4) as f32;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
