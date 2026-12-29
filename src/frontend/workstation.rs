@@ -847,7 +847,7 @@ impl Workstation {
             _ => "auto",
         }
         .into();
-        next.runtime_device = if matches!(self.opt_device, 2 | 3 | 4) {
+        next.runtime_device = if matches!(self.opt_device, 2..=4) {
             Some(self.opt_runtime_device.trim().to_string()).filter(|v| !v.is_empty())
         } else {
             None
@@ -1408,7 +1408,7 @@ impl Workstation {
             _ => "auto",
         }
         .into();
-        if matches!(self.opt_device, 2 | 3 | 4) {
+        if matches!(self.opt_device, 2..=4) {
             req.runtime_device =
                 Some(self.opt_runtime_device.trim().to_string()).filter(|v| !v.is_empty());
             req.gpu_layers = self
@@ -1615,6 +1615,7 @@ impl Workstation {
             methods::MethodRequest::Pq25 { job, .. } => ("pq25_encode", job.source.clone(), job.output.clone()),
             methods::MethodRequest::PickBest { evidence, .. } => ("hybrid_select", evidence.clone(), evidence.clone()),
             methods::MethodRequest::Mixed { source, output, .. } => ("mixed_quant", source.clone(), output.clone()),
+            methods::MethodRequest::Tool { inputs, output, .. } => ("low_bit_tool", inputs.first().cloned().unwrap_or_default(), output.clone()),
         };
         let mode = methods::NAMES[self.methods.method.min(methods::NAMES.len() - 1)];
         let job_id = record_job_start(workflow, &source, &output, mode, "Running").unwrap_or_else(|_| "method_job".into());
@@ -3200,6 +3201,7 @@ impl Workstation {
                 methods::ADAPTIVE => ("Adaptive search under an error budget", "Gives each tensor its own precision from measured sensitivity scores, builds several sizes, answers your test questions with each one on the CPU, and keeps the smallest size whose score drops by no more than the budget. Needs the original F16, BF16 or F32 GGUF.", true),
                 methods::PQ25 => ("PQ25 encode of a PLE table range", "Encodes one range of a Qwen4 per-layer embedding table (stored as Q5_0) into the compact PQ25 format with your dictionary files. The CPU encoder is the exact reference; a GPU worker is checked row by row against it. Writes a raw payload for the shard and assembly steps, not a finished model.", true),
                 methods::MIXED => ("Mixed quant (one pass)", "Gives every part of the model its own precision from a recipe (built-in studio recipes, a measured Ojon recipe, or your own file) and builds ONE mixed GGUF in a single quantize pass. Works on BF16/F16 and on Q8_0/Q6_K files. An optional quality check measures it against the source and says pass or fail.", true),
+                methods::LOWBIT => ("Low-bit tools", "The newest Ojon methods, one at a time: Jote rounds mixture-of-experts layers at 2-3 bits with pooled statistics; LDLQ re-rounds an existing quant at the same size using real input statistics; the row trellis packs a big word table at 1-2 bits; plus tensor swap, adding a script to the vocabulary, and expert pruning. Each tool shows its plan first and writes a new file or folder next to your model; test the result before you rely on it.", true),
                 _ => ("Pick the best measured file", "Reads a quality evidence file with measured task scores, speed and memory, and picks the smallest file that keeps quality, saves at least the set percentage and keeps the set share of the speed. It only ranks measurements you already have; it runs no model.", false),
             };
             let focused = match new_focus { Some(Focus::Method(i)) => Some(i), _ => None };
@@ -3397,7 +3399,7 @@ impl Workstation {
                 *opt_goal = goal;
             }
             if let Some(profile)=a.native_profile{*native_profile=profile;}
-            if a.toggle_refine{*native_refine=!*native_refine;}
+            if a.toggle_refine{*native_refine = !*native_refine;}
             if let Some(device) = a.device {
                 *opt_device = device;
             }
@@ -3422,7 +3424,8 @@ impl Workstation {
             if a.compare.run {
                 compare_run = opt_candidate_path.clone();
             }
-            if native {if let Some(result)=native_result{if let Some(path)=result["output"].as_str(){let path=PathBuf::from(path);if a.open_folder{open_folder_target=path.parent().map(Path::to_path_buf);}if a.export{export_report_json=Some((path.with_extension("quantization-report.json"),result.clone()));}}}}
+            if native {if let Some(result)=native_result{if let Some(path)=result["output"].as_str(){let path=PathBuf::from(path);if a.open_folder{open_folder_target=path.parent().map(Path::to_path_buf);}
+                if a.export{export_report_json=Some((path.with_extension("quantization-report.json"),result.clone()));}}}}
             if !native {if let Some(path) = &opt_candidate_path {
                 if a.open_folder {
                     open_folder_target = path.parent().map(Path::to_path_buf);
@@ -3932,10 +3935,8 @@ impl Workstation {
                                             if hist.button_secondary("Load Saved Result").clicked() {
                                                 load_candidate_target = Some(PathBuf::from(cand));
                                             }
-                                        } else if item.status == "CHECKPOINT_RECOVERABLE" {
-                                            if hist.button_secondary("Recover Source & Output").clicked() {
-                                                load_candidate_target = Some(PathBuf::from(&item.source_model));
-                                            }
+                                        } else if item.status == "CHECKPOINT_RECOVERABLE" && hist.button_secondary("Recover Source & Output").clicked() {
+                                            load_candidate_target = Some(PathBuf::from(&item.source_model));
                                         }
                                     }
                                 }
@@ -4097,7 +4098,7 @@ impl Workstation {
                                             adv.dropdown("Choose runtime",opt_device,&[
                                                 "Auto (Discrete GPU / CPU fallback)","CPU","CUDA backend","SYCL backend","Vulkan backend"
                                             ]);
-                                            if matches!(*opt_device,2|3|4){
+                                            if matches!(*opt_device, 2..=4){
                                                 adv.label("Exact device ID from your installed runtime (e.g. Vulkan2, CUDA0)");
                                                 if adv.text_input(opt_runtime_device,"e.g. Vulkan2 or CUDA0").clicked(){
                                                     new_focus=Some(Focus::OptRuntimeDevice);
@@ -4171,10 +4172,8 @@ impl Workstation {
                                                 }
                                             }
                                         }
-                                        if valid&&unchanged&&!busy{
-                                            if card.button("Approve & Run Selected Backend").clicked(){
-                                                opt_run=true;
-                                            }
+                                        if valid && unchanged && !busy && card.button("Approve & Run Selected Backend").clicked() {
+                                            opt_run=true;
                                         }
                                     }else{
                                         card.label("Click 'Optimise Model' above for automatic execution, or 'Build Read-Only Plan' to inspect first.");

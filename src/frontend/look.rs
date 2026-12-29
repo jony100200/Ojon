@@ -342,7 +342,7 @@ impl Paint<'_> {
         self.fill(rect, fill, radius, Some(border));
         self.specular_rim(rect, radius);
         if let Some(tint) = accent_top {
-            let bar_w = (rect.width() - 40.0).min(120.0).max(32.0);
+            let bar_w = (rect.width() - 40.0).clamp(32.0, 120.0);
             let bar = Rect::from_min_size(
                 Vec2::new(rect.center().x - bar_w * 0.5, rect.min.y),
                 Vec2::new(bar_w, 3.0),

@@ -184,11 +184,27 @@ The GUI uses [Kathamo](https://github.com/jony100200/Kathamo). The Rust CLI rema
 |---|---|
 | Home | Start a job, see the running job and recent models. |
 | Quantize | Choose a model, choose a goal (Best Quality, Balanced, Smallest Practical), review and start. Shows the stage, time and last log line while it runs, then the accepted model with its size and measured quality. |
+| Quantize → method tabs | Recompress a GGUF, Adaptive (error budget), PQ25 table encode, Pick best measured, Mixed quant (one pass), and **Low-bit tools** (below). Every tab previews its plan first and runs only after you approve it. |
 | Compare answers | On a finished result: send one question to the original and to the smaller model and read both replies. Nothing is scored. |
 | Uncensor | The same three steps. The original file is never changed, and a result is kept only if the measurements pass; a rejected run says so and lists each candidate's measured rates. |
 | Queue | The running job and past jobs, with Load result where a job left one. |
 | Models | Models you opened, models Ojon made, and GGUF files in your folders. |
 | Tools, Backends & Setup | The detailed workstation pages and tool paths. |
+
+### Low-bit tools (Quantize → Low-bit tools)
+
+The newest methods, one tool at a time. Each writes a **new** file or folder next to your model; your files are never changed.
+
+| Tool | What it does | You choose |
+|---|---|---|
+| Jote: MoE experts at 2-3 bits | Rounds mixture-of-experts layers with each expert's statistics blended with the layer's shared estimate, so rarely used experts still round well. One shard per layer. | the model (first shard), the folder of captured expert inputs, Q2_K or Q3_K, the layer range |
+| LDLQ: same size, better rounding | Re-rounds the K-quant numbers of a **copy** of your quant on the same scales, using real input statistics. Same size and format. | the higher-precision source, the statistics file, the quant to improve |
+| Row trellis: word table at 1-2 bits | Packs a big word table at 1 or 2 bits per number, choosing each row's codes together. | the model, 1 or 2 bits |
+| Swap a tensor from another GGUF | Takes the named tensors from a donor and keeps every other byte unchanged. | the donor, the tensor names |
+| Add a script to the vocabulary | Adds a donor's merges for one script (for example Bengali) without changing any existing token. | the donor, the script |
+| Prune rarely used experts | Keeps the most used experts per layer from a routing trace. Smaller and faster, but the model loses what the dropped experts knew. | the routing trace, experts to keep per layer |
+
+Quality is not checked by these tools: test the result (Test model, or Tools → KLD) before you rely on it.
 
 The setup assistant lists the tools Ojon drives; it does not install them. A repeat run on a model that already has a finished result writes to a new numbered folder.
 

@@ -404,6 +404,20 @@ fn compare_card(p: &mut Paint, left: f32, y: f32, width: f32, v: &CompareView, t
     (rect.max.y + 20.0, a)
 }
 
+/// How many lines of chips a choice row needs in `room` pixels (the same layout the row draws).
+fn chip_lines(options: &[&str], room: f32) -> usize {
+    let (mut lines, mut used) = (1usize, 0.0f32);
+    for option in options {
+        let w = (measure_text(option, 13.0, false) + 24.0).round();
+        if used > 0.0 && used + w > room {
+            lines += 1;
+            used = 0.0;
+        }
+        used += w + 8.0;
+    }
+    lines
+}
+
 // ---------------------------------------------------------------- Quantize
 /// The method tabs above every Quantize page. Returns the tab clicked, if any.
 fn method_tabs(p: &mut Paint, left: f32, y: f32, width: f32, current: usize, busy: bool) -> (f32, Option<usize>) {
@@ -508,11 +522,20 @@ pub fn method_page(p: &mut Paint, icons: &mut IconAtlas, area: Rect, scroll: f32
     y = step_heading(p, left, y, width, &format!("Step {step} — Settings"), "Kept until you close Ojon");
     step += 1;
     let row_h = 50.0;
-    let settings = Rect::from_min_size(Vec2::new(left, y), Vec2::new(width, 16.0 + v.fields.len() as f32 * row_h));
-    p.card(settings);
     let label_w = 160.0;
+    // Choice rows wrap their chips onto extra lines instead of dropping options that do not fit.
+    let chip_room = width - 44.0 - label_w;
+    let lines: Vec<usize> = v.fields.iter().map(|f| match f {
+        Field::Choice { options, .. } => chip_lines(options, chip_room),
+        _ => 1,
+    }).collect();
+    let extra = |n: usize| (n.saturating_sub(1)) as f32 * 40.0;
+    let total: f32 = lines.iter().map(|&n| row_h + extra(n)).sum();
+    let settings = Rect::from_min_size(Vec2::new(left, y), Vec2::new(width, 16.0 + total));
+    p.card(settings);
+    let mut ry = y + 14.0 - row_h;
     for (i, field) in v.fields.iter().enumerate() {
-        let ry = y + 14.0 + i as f32 * row_h;
+        ry += if i == 0 { row_h } else { row_h + extra(lines[i - 1]) };
         let x = left + 22.0;
         let vx = x + label_w;
         let room = width - 44.0 - label_w;
@@ -549,13 +572,14 @@ pub fn method_page(p: &mut Paint, icons: &mut IconAtlas, area: Rect, scroll: f32
             }
             Field::Choice { id, label, options, selected } => {
                 p.centred_y(label, x, row, 13.5, true, look::text());
-                let mut cx = vx;
+                let (mut cx, mut cy) = (vx, ry + 2.0);
                 for (k, option) in options.iter().enumerate() {
                     let w = (measure_text(option, 13.0, false) + 24.0).round();
-                    if cx + w > row.max.x {
-                        break;
+                    if cx + w > row.max.x && cx > vx {
+                        cx = vx;
+                        cy += 40.0;
                     }
-                    let chip = Rect::from_min_size(Vec2::new(cx, ry + 2.0), Vec2::new(w, 32.0));
+                    let chip = Rect::from_min_size(Vec2::new(cx, cy), Vec2::new(w, 32.0));
                     let on = k == *selected;
                     let hot = p.hovered(chip);
                     let border = if on { accent() } else if hot { mix(line(), muted(), 0.3) } else { line() };

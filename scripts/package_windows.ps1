@@ -1,4 +1,5 @@
-# Builds Ojon and makes a Windows zip: all five programs, bundled data, guides,
+# Builds Ojon and makes a Windows zip: every Ojon program (the GUI's Low-bit tools run the
+# ojon_* tools next to it), bundled data, guides,
 # and a per-user installer. Output: dist\Ojon-<version>-windows-x64.zip
 #
 #   pwsh scripts\package_windows.ps1            # build, then package
@@ -36,7 +37,13 @@ if ((Test-Path $stage) -or (Test-Path $zip) -or (Test-Path "$zip.sha256")) {
 }
 New-Item -ItemType Directory -Force $stage | Out-Null
 
-foreach ($exe in "ojon.exe", "ojon-gui.exe", "ojon_encoder_int8.exe", "ojon_ple_encode.exe", "ojon_ple_pack.exe") {
+$programs = @(
+    "ojon.exe", "ojon-gui.exe", "ojon_encoder_int8.exe", "ojon_ple_encode.exe", "ojon_ple_pack.exe",
+    # Low-bit tools (Quantize > Low-bit tools runs these from the install folder)
+    "ojon_ldlq.exe", "ojon_pooled_experts.exe", "ojon_table_pack.exe", "ojon_expert_prune.exe",
+    "ojon_vocab_extend.exe", "ojon_grams_from_capture.exe"
+)
+foreach ($exe in $programs) {
     $built = Join-Path $TargetDir "release\$exe"
     if (-not (Test-Path $built)) { throw "$exe is not built: run without -SkipBuild" }
     Copy-Item $built $stage

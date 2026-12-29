@@ -20,6 +20,17 @@ All notable changes to Ojon. Dates are release dates; sizes and scores in exampl
 - **Swap a tensor from another GGUF** (`ojon gguf-swap-tensor`): takes one tensor's type, shape and payload from a
   donor file, streamed from disk, and keeps everything else byte for byte. Useful for trying another embedding table.
 - `ojon_ldlq` reads Q8_0 sources.
+- **Row-trellis word tables** (`ojon_table_pack`): packs an embedding or PLE table at 1 or 2 bits per number with a
+  row trellis (codes for a whole row chosen together); reads Q8_0 tables; integrated with the pooled-expert and LDLQ tools.
+- `ojon_ldlq` reads NVFP4 tensors (64-value blocks with four UE4M3 scales).
+- Uncensor: control-vector edits pick each block's writer tensors from tensor metadata (attention output, linear-attention
+  output, shared and routed expert down projections), so hybrid attention models are edited where the direction is written.
+- **Desktop: Low-bit tools tab** (Quantize → Low-bit tools): Jote pooled experts, LDLQ re-round (on a copy),
+  row-trellis word tables, tensor swap, vocabulary extension and expert pruning, each with the usual plan → approve →
+  run flow, live log and an honest "quality not tested" result. The Windows package now ships these tools.
+- **Desktop: choice rows wrap** instead of hiding options that do not fit.
+- **LLM evaluation turns thinking off on newer chat templates** (`enable_thinking=false` alongside `/no_think`), so
+  Qwen3.5-class models answer instead of thinking until the token limit.
 ### Experimental
 - Output-aware alignment before rounding (`ojon_ldlq --cross`). Not recommended yet: the layer-by-layer version is still to come.
 ### Since 0.3.0 (already on main)

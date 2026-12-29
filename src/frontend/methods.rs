@@ -1,6 +1,8 @@
 //! The extra quantization methods offered on the Quantize screen beside the guided
 //! flow: recompress an existing GGUF, adaptive search under an error budget, PQ25
-//! encoding of a PLE table range, and picking the best measured file.
+//! encoding of a PLE table range, picking the best measured file, and the low-bit tools
+//! (Jote pooled experts, LDLQ re-round, row-trellis word tables, tensor swap, vocabulary
+//! extension, expert pruning), which run the matching Ojon programs next to this one.
 //! Choices live in memory only; nothing here reads or writes the settings file.
 
 use ojon_backend::quant::ple::{
@@ -24,8 +26,25 @@ pub const ADAPTIVE: usize = 2;
 pub const PQ25: usize = 3;
 pub const PICK_BEST: usize = 4;
 pub const MIXED: usize = 5;
+pub const LOWBIT: usize = 6;
 /// The method tabs on the Quantize screen, in order.
-pub const NAMES: [&str; 6] = ["Guided", "Recompress a GGUF", "Adaptive (error budget)", "PQ25 table encode", "Pick best measured", "Mixed quant (one pass)"];
+pub const NAMES: [&str; 7] = ["Guided", "Recompress a GGUF", "Adaptive (error budget)", "PQ25 table encode", "Pick best measured", "Mixed quant (one pass)", "Low-bit tools"];
+
+/// The low-bit tools, in the order of the tool picker.
+pub const TOOL_JOTE: usize = 0;
+pub const TOOL_LDLQ: usize = 1;
+pub const TOOL_TRELLIS: usize = 2;
+pub const TOOL_SWAP: usize = 3;
+pub const TOOL_VOCAB: usize = 4;
+pub const TOOL_PRUNE: usize = 5;
+const TOOLS: [&str; 6] = [
+    "Jote: MoE experts at 2-3 bits",
+    "LDLQ: same size, better rounding",
+    "Row trellis: word table at 1-2 bits",
+    "Swap a tensor from another GGUF",
+    "Add a script to the vocabulary",
+    "Prune rarely used experts",
+];
 
 /// One-pass recipes: every JSON file in data/recipes (studio-balanced first), then "a recipe file I choose".
 /// A new recipe (for example a measured one saved from a search) is just a new file there.
@@ -74,6 +93,9 @@ pub const C_LOSS: usize = 3;
 pub const C_ENCODER: usize = 4;
 pub const C_RECIPE: usize = 5;
 pub const C_CHECK: usize = 6;
+pub const C_TOOL: usize = 7;
+pub const C_BITS: usize = 8;
+const N_CHOICES: usize = 9;
 // File ids.
 pub const F_SCORES: usize = 0;
 pub const F_SUITE: usize = 1;
@@ -85,7 +107,11 @@ pub const F_WORKER: usize = 6;
 pub const F_EVIDENCE: usize = 7;
 pub const F_RECIPE: usize = 8;
 pub const F_CORPUS: usize = 9;
-const N_FILES: usize = 10;
+/// Low-bit tools: the second input (recordings folder, statistics, donor or routing trace).
+pub const F_SECOND: usize = 10;
+/// LDLQ: the quantized file to improve (a copy of it is re-rounded).
+pub const F_TARGET: usize = 11;
+const N_FILES: usize = 12;
 // Text ids.
 pub const T_HEAD: usize = 0;
 pub const T_START: usize = 1;
@@ -93,7 +119,11 @@ pub const T_ROWS: usize = 2;
 pub const T_BASELINE: usize = 3;
 pub const T_SAVING: usize = 4;
 pub const T_SPEED: usize = 5;
-pub const N_TEXTS: usize = 6;
+/// Jote: the layer range, FIRST-LAST.
+pub const T_LAYERS: usize = 6;
+/// Tensor names (swap), script (vocabulary) or experts to keep per layer (prune).
+pub const T_EXTRA: usize = 7;
+pub const N_TEXTS: usize = 8;
 
 /// Title and filter for the file dialog of each file field.
 pub fn file_dialog(id: usize) -> (&'static str, &'static str) {
@@ -105,6 +135,8 @@ pub fn file_dialog(id: usize) -> (&'static str, &'static str) {
         F_EVIDENCE => ("Select quality evidence (JSON)", "Evidence (*.json)|*.json|All Files (*.*)|*.*"),
         F_RECIPE => ("Select a recipe (JSON)", "Recipe (*.json)|*.json|All Files (*.*)|*.*"),
         F_CORPUS => ("Select the text used for the quality check", "Text (*.txt;*.raw)|*.txt;*.raw|All Files (*.*)|*.*"),
+        F_SECOND => ("Select the second input for this tool", "All Files (*.*)|*.*"),
+        F_TARGET => ("Select the quantized GGUF to improve", "GGUF (*.gguf)|*.gguf|All Files (*.*)|*.*"),
         _ => ("Select a PQ25 dictionary file", "All Files (*.*)|*.*"),
     }
 }
@@ -135,11 +167,14 @@ pub enum MethodRequest {
     Pq25 { job: PleEncodeJob, start: u64, base_book: PathBuf, residual_book: PathBuf, gram: PathBuf },
     PickBest { evidence: PathBuf, baseline_bytes: u64, min_saving: f64, speed_ratio: f64 },
     Mixed { source: PathBuf, recipe: PathBuf, recipe_name: String, output: PathBuf, quantizer: PathBuf, imatrix: Option<PathBuf>, corpus: Option<PathBuf>, chunks: Option<u32> },
+    /// One low-bit tool: optional copy of an input to the output first (LDLQ edits in place),
+    /// then each step runs one Ojon program with its arguments, in order.
+    Tool { tool: usize, inputs: Vec<PathBuf>, copy_first: Option<(PathBuf, PathBuf)>, steps: Vec<(String, Vec<String>)>, output: PathBuf, output_is_folder: bool },
 }
 
 pub struct Methods {
     pub method: usize,
-    pub choices: [usize; 7],
+    pub choices: [usize; N_CHOICES],
     pub files: [String; N_FILES],
     pub texts: [String; N_TEXTS],
     pub planned: Option<(MethodRequest, Value)>,
@@ -152,9 +187,9 @@ impl Default for Methods {
     fn default() -> Self {
         Self {
             method: GUIDED,
-            choices: [0, 1, 0, 1, 0, 0, 0],
+            choices: [0, 1, 0, 1, 0, 0, 0, 0, 0],
             files: Default::default(),
-            texts: ["0".into(), "0".into(), "32768".into(), String::new(), "5".into(), "0.85".into()],
+            texts: ["0".into(), "0".into(), "32768".into(), String::new(), "5".into(), "0.85".into(), "0-39".into(), String::new()],
             planned: None,
             result: None,
             running: false,
@@ -308,7 +343,84 @@ impl Methods {
                     chunks,
                 })
             }
+            LOWBIT => self.tool_request(&source, &folder, need),
             _ => Err("The guided method uses the main Quantize flow".into()),
+        }
+    }
+
+    /// The low-bit tool on screen as program steps. Every output is a new file or folder next to the model.
+    fn tool_request(&self, source: &Path, folder: &Path, need: impl Fn(usize, &str) -> Result<PathBuf, String>) -> Result<MethodRequest, String> {
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let name = stem(source);
+        let tool = self.choices[C_TOOL].min(TOOLS.len() - 1);
+        let extra = self.texts[T_EXTRA].trim().to_string();
+        let req = |inputs: Vec<PathBuf>, copy_first, steps, output: PathBuf, output_is_folder| {
+            Ok(MethodRequest::Tool { tool, inputs, copy_first, steps, output, output_is_folder })
+        };
+        match tool {
+            TOOL_JOTE => {
+                let picked = need(F_SECOND, "the recordings folder (expert inputs captured from the model)")?;
+                // The file picker selects files: a file inside the recordings folder stands for that folder.
+                let recordings = if picked.is_file() { picked.parent().map(Path::to_path_buf).unwrap_or(picked) } else { picked };
+                let layers = self.texts[T_LAYERS].trim().to_string();
+                let ok = layers.split_once('-').is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok());
+                if !ok {
+                    return Err("Layers must look like 0-39 (first-last)".into());
+                }
+                let bits = if self.choices[C_BITS] == 1 { "q3" } else { "q2" };
+                let out = folder.join(format!("{name}-Ojon-Jote-{bits}"));
+                let steps = vec![("ojon_pooled_experts".to_string(), vec![s(source), s(&recordings), s(&out), bits.into(), layers])];
+                req(vec![source.to_path_buf(), recordings], None, steps, out, true)
+            }
+            TOOL_LDLQ => {
+                let grams = need(F_SECOND, "the input statistics file (.bin)")?;
+                let target = need(F_TARGET, "the quantized GGUF to improve")?;
+                let out = folder.join(format!("{}-Ojon-LDLQ.gguf", stem(&target)));
+                let steps = vec![("ojon_ldlq".to_string(), vec![s(source), s(&grams), s(&out)])];
+                req(vec![source.to_path_buf(), grams, target.clone()], Some((target, out.clone())), steps, out, false)
+            }
+            TOOL_TRELLIS => {
+                let bits = if self.choices[C_BITS] == 1 { "2" } else { "1" };
+                let out = folder.join(format!("{name}-Ojon-Trellis{bits}.gguf"));
+                let steps = vec![("ojon_table_pack".to_string(), vec![s(source), s(&out), bits.into()])];
+                req(vec![source.to_path_buf()], None, steps, out, false)
+            }
+            TOOL_SWAP => {
+                let donor = need(F_SECOND, "the donor GGUF")?;
+                let names: Vec<String> = extra.split_whitespace().map(str::to_owned).collect();
+                if names.is_empty() {
+                    return Err("Type the tensor names to take from the donor (for example per_layer_token_embd.weight)".into());
+                }
+                let out = folder.join(format!("{name}-Ojon-Swap.gguf"));
+                let mut args = vec!["gguf-swap-tensor".to_string(), s(source), s(&donor), s(&out)];
+                args.extend(names);
+                args.push("--confirm".into());
+                req(vec![source.to_path_buf(), donor], None, vec![("ojon".to_string(), args)], out, false)
+            }
+            TOOL_VOCAB => {
+                let donor = need(F_SECOND, "the donor GGUF (a model that already knows the script)")?;
+                let script = if extra.is_empty() { "bengali".to_string() } else { extra.to_lowercase() };
+                if !script.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                    return Err("The script name may only contain letters, digits and '-'".into());
+                }
+                let out = folder.join(format!("{name}-Ojon-Vocab-{script}.gguf"));
+                let steps = vec![("ojon_vocab_extend".to_string(), vec![s(source), s(&donor), s(&out), "--script".into(), script])];
+                req(vec![source.to_path_buf(), donor], None, steps, out, false)
+            }
+            _ => {
+                let trace = need(F_SECOND, "the routing trace (which experts each token used)")?;
+                let keep: usize = number(&extra, "Experts to keep per layer")?;
+                if keep == 0 {
+                    return Err("Keep at least one expert per layer".into());
+                }
+                let keep_file = folder.join(format!("{name}-keep{keep}.json"));
+                let out = folder.join(format!("{name}-Ojon-Prune{keep}.gguf"));
+                let steps = vec![
+                    ("ojon_expert_prune".to_string(), vec!["plan".into(), s(source), s(&trace), keep.to_string(), s(&keep_file)]),
+                    ("ojon_expert_prune".to_string(), vec!["prune".into(), s(source), s(&keep_file), s(&out)]),
+                ];
+                req(vec![source.to_path_buf(), trace], None, steps, out, false)
+            }
         }
     }
 
@@ -361,6 +473,35 @@ impl Methods {
                 rows.push(choice(C_CHECK, "Quality check", CHECKS.iter().map(|c| c.0).collect()));
                 if self.choices[C_CHECK] != CHECKS.len() - 1 {
                     rows.push(file(F_CORPUS, "Check text", "Choose a text file (e.g. wikitext) for the quality check"));
+                }
+                rows
+            }
+            LOWBIT => {
+                let tool = self.choices[C_TOOL].min(TOOLS.len() - 1);
+                let mut rows = vec![choice(C_TOOL, "Tool", TOOLS.to_vec())];
+                match tool {
+                    TOOL_JOTE => rows.extend([
+                        file(F_SECOND, "Recordings", "Choose the folder of captured expert inputs (one file per layer)"),
+                        choice(C_BITS, "Expert precision", vec!["Q2_K", "Q3_K"]),
+                        text(T_LAYERS, "Layers (first-last)"),
+                    ]),
+                    TOOL_LDLQ => rows.extend([
+                        file(F_SECOND, "Input statistics", "Choose the statistics file (.bin) made from real text"),
+                        file(F_TARGET, "Quant to improve", "Choose the Q2_K-Q6_K GGUF to re-round (a copy is made)"),
+                    ]),
+                    TOOL_TRELLIS => rows.push(choice(C_BITS, "Bits per number", vec!["1 bit", "2 bits"])),
+                    TOOL_SWAP => rows.extend([
+                        file(F_SECOND, "Donor GGUF", "Choose the GGUF that has the tensor you want"),
+                        text(T_EXTRA, "Tensor names (space-separated)"),
+                    ]),
+                    TOOL_VOCAB => rows.extend([
+                        file(F_SECOND, "Donor GGUF", "Choose a model whose vocabulary already covers the script"),
+                        text(T_EXTRA, "Script (default bengali)"),
+                    ]),
+                    _ => rows.extend([
+                        file(F_SECOND, "Routing trace", "Choose the trace of which experts each token used"),
+                        text(T_EXTRA, "Experts to keep per layer"),
+                    ]),
                 }
                 rows
             }
@@ -542,7 +683,93 @@ pub fn plan(req: &MethodRequest) -> io::Result<Value> {
             let value = ojon_backend::quality::recommend_balanced_hybrid(&report, *baseline_bytes, *min_saving, *speed_ratio)?;
             Ok(pick_best_result(value))
         }
+        MethodRequest::Tool { tool, inputs, steps, output, output_is_folder, .. } => tool_plan(*tool, inputs, steps, output, *output_is_folder),
     }
+}
+
+/// An Ojon program next to the running one (`ojon`, `ojon_ldlq`, ...), as the installer places them.
+fn ojon_program(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let p = exe.parent()?.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    p.is_file().then_some(p)
+}
+
+/// What each low-bit tool does, in plain words, for the plan.
+fn tool_about(tool: usize) -> &'static str {
+    match tool {
+        TOOL_JOTE => "Jote: each expert's rounding uses its own measured inputs blended with the layer's shared estimate, so rarely used experts still round well at 2-3 bits. Writes one shard per layer.",
+        TOOL_LDLQ => "LDLQ: re-rounds the K-quant numbers of a copy of your quant on the same scales, using real input statistics. Same size and format; usually closer to the original.",
+        TOOL_TRELLIS => "Row trellis: packs the big word table at 1 or 2 bits per number, choosing each row's codes together instead of one at a time.",
+        TOOL_SWAP => "Takes the named tensors (type, shape and data) from the donor and keeps every other byte of your model unchanged.",
+        TOOL_VOCAB => "Adds the donor's merges for one script to the vocabulary without changing any existing token; new rows start as the mean of the pieces they replace.",
+        TOOL_PRUNE => "Counts which experts the routing trace used and keeps only the most used ones per layer. Smaller and faster, but the model loses what the dropped experts knew.",
+        _ => "",
+    }
+}
+
+fn tool_plan(tool: usize, inputs: &[PathBuf], steps: &[(String, Vec<String>)], output: &Path, output_is_folder: bool) -> io::Result<Value> {
+    let mut problems = Vec::new();
+    for (program, _) in steps {
+        if ojon_program(program).is_none() {
+            problems.push(format!("{program} is not installed next to Ojon; reinstall or build it"));
+        }
+    }
+    for input in inputs {
+        if !input.exists() {
+            problems.push(format!("{} is missing", plain(input)));
+        }
+    }
+    if output.exists() {
+        problems.push(format!("{} already exists; move or rename it first", plain(output)));
+    }
+    let source_bytes = inputs.first().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+    let parent = output.parent().unwrap_or(Path::new("."));
+    let free = inputs.first().and_then(|src| free_bytes(src, parent));
+    if free.is_some_and(|f| f < source_bytes) {
+        problems.push(format!("Not enough free space next to the output (needs up to {})", gib(source_bytes)));
+    }
+    problems.dedup();
+    let blocker = problems.first().cloned();
+    let mut summary = vec![
+        format!("{}: {}", TOOLS[tool], tool_about(tool)),
+        format!("Output {}: {}", if output_is_folder { "folder" } else { "file" }, plain(output)),
+    ];
+    for (program, args) in steps {
+        summary.push(format!("Runs {program} {}", args.first().map(String::as_str).filter(|a| !a.contains(['/', '\\'])).unwrap_or("")).trim_end().to_string());
+    }
+    summary.push("Quality is not checked here: test the new file (Test model, or Tools → KLD) before you rely on it".into());
+    Ok(json!({"method":"lowbit","tool":TOOLS[tool],"output":output,"source_bytes":source_bytes,"free_output_volume_bytes":free,
+        "steps":steps.iter().map(|(p, a)| json!({"program":p,"args":a})).collect::<Vec<_>>(),
+        "run_ready":blocker.is_none(),"blocker":blocker,"problems":problems,"summary":summary}))
+}
+
+fn tool_run(tool: usize, copy_first: &Option<(PathBuf, PathBuf)>, steps: &[(String, Vec<String>)], output: &Path, output_is_folder: bool, log: &mut dyn FnMut(&str)) -> io::Result<Value> {
+    let started = std::time::Instant::now();
+    if let Some((from, to)) = copy_first {
+        log(&format!("Copying {} to {}", plain(from), plain(to)));
+        std::fs::copy(from, to)?;
+    }
+    for (program, args) in steps {
+        if ojon_backend::is_job_cancelled() {
+            return Err(io::Error::other("cancelled"));
+        }
+        let exe = ojon_program(program).ok_or_else(|| io::Error::other(format!("{program} is not installed next to Ojon")))?;
+        log(&format!("Running {program}"));
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(args);
+        ojon_backend::jobs::run_with_log(&mut cmd, |line| log(line))?;
+    }
+    let bytes = if output_is_folder {
+        std::fs::read_dir(output)?.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()
+    } else {
+        std::fs::metadata(output)?.len()
+    };
+    Ok(json!({"accepted":false,"output":output,"output_bytes":bytes,"tool":TOOLS[tool],
+        "task_quality_test":"NOT_RUN","runtime_load_test":"NOT_RUN",
+        "headline":format!("{} finished; quality not tested yet", TOOLS[tool]),
+        "summary":[format!("Output: {}", plain(output)),
+            format!("Size: {} in {:.1} min", gib(bytes), started.elapsed().as_secs_f64() / 60.0),
+            "Next: Test model, or measure it in Tools, before you use it".to_string()]}))
 }
 
 fn pick_best_result(mut value: Value) -> Value {
@@ -634,6 +861,7 @@ pub fn run(req: &MethodRequest, log: &mut dyn FnMut(&str)) -> io::Result<Value> 
                     match kld { Some(k) => format!("Quality: mean KLD {k:.4} vs the source (pass <= {MIXED_PASS_KLD})"), None => "Quality: not measured".into() },
                     format!("Recipe {recipe_name}; built in {:.0} min; receipt {}", started.elapsed().as_secs_f64() / 60.0, plain(&receipt))]}))
         }
+        MethodRequest::Tool { tool, copy_first, steps, output, output_is_folder, .. } => tool_run(*tool, copy_first, steps, output, *output_is_folder, log),
     }
 }
 
@@ -680,6 +908,77 @@ mod tests {
         m.files[F_EVIDENCE] = "e.json".into();
         let MethodRequest::PickBest { baseline_bytes, min_saving, speed_ratio, .. } = m.request(&ctx("")).unwrap() else { panic!() };
         assert_eq!((baseline_bytes, min_saving, speed_ratio), (1000, 5.0, 0.85));
+    }
+
+    #[test]
+    fn low_bit_tools_build_their_program_steps() {
+        let mut m = Methods { method: LOWBIT, ..Default::default() };
+        let src = "M:/m/model-Q8_0.gguf";
+        // Jote: needs recordings, checks the layer range, writes a folder.
+        assert!(m.request(&ctx(src)).unwrap_err().contains("recordings"));
+        m.files[F_SECOND] = "M:/m/rec".into();
+        m.texts[T_LAYERS] = "zero-39".into();
+        assert!(m.request(&ctx(src)).unwrap_err().contains("0-39"));
+        m.texts[T_LAYERS] = "0-39".into();
+        m.choices[C_BITS] = 1;
+        let MethodRequest::Tool { steps, output, output_is_folder, .. } = m.request(&ctx(src)).unwrap() else { panic!() };
+        assert!(output_is_folder);
+        assert_eq!(output, PathBuf::from("M:/m/model-Q8_0-Ojon-Jote-q3"));
+        assert_eq!(steps[0].0, "ojon_pooled_experts");
+        assert_eq!(steps[0].1[3..], ["q3".to_string(), "0-39".to_string()]);
+        // LDLQ: re-rounds a copy of the target, never the target itself.
+        m.choices[C_TOOL] = TOOL_LDLQ;
+        m.files[F_SECOND] = "M:/m/grams.bin".into();
+        assert!(m.request(&ctx(src)).unwrap_err().contains("improve"));
+        m.files[F_TARGET] = "M:/m/model-Q2_K.gguf".into();
+        let MethodRequest::Tool { copy_first, steps, output, .. } = m.request(&ctx(src)).unwrap() else { panic!() };
+        assert_eq!(output, PathBuf::from("M:/m/model-Q2_K-Ojon-LDLQ.gguf"));
+        assert_eq!(copy_first, Some((PathBuf::from("M:/m/model-Q2_K.gguf"), output.clone())));
+        assert_eq!(steps[0].1.last().map(PathBuf::from), Some(output));
+        // Swap needs names; the names go between the paths and --confirm.
+        m.choices[C_TOOL] = TOOL_SWAP;
+        m.files[F_SECOND] = "M:/m/donor.gguf".into();
+        m.texts[T_EXTRA].clear();
+        assert!(m.request(&ctx(src)).unwrap_err().contains("tensor names"));
+        m.texts[T_EXTRA] = "per_layer_token_embd.weight".into();
+        let MethodRequest::Tool { steps, .. } = m.request(&ctx(src)).unwrap() else { panic!() };
+        assert_eq!(steps[0].0, "ojon");
+        assert_eq!(steps[0].1.first().map(String::as_str), Some("gguf-swap-tensor"));
+        assert_eq!(steps[0].1.last().map(String::as_str), Some("--confirm"));
+        // Vocabulary: default script, and no odd characters in the file name.
+        m.choices[C_TOOL] = TOOL_VOCAB;
+        m.texts[T_EXTRA].clear();
+        let MethodRequest::Tool { output, .. } = m.request(&ctx(src)).unwrap() else { panic!() };
+        assert_eq!(output, PathBuf::from("M:/m/model-Q8_0-Ojon-Vocab-bengali.gguf"));
+        m.texts[T_EXTRA] = "../x".into();
+        assert!(m.request(&ctx(src)).is_err());
+        // Prune: plan then prune, from the same keep file.
+        m.choices[C_TOOL] = TOOL_PRUNE;
+        m.files[F_SECOND] = "M:/m/trace.json".into();
+        m.texts[T_EXTRA] = "0".into();
+        assert!(m.request(&ctx(src)).is_err());
+        m.texts[T_EXTRA] = "128".into();
+        let MethodRequest::Tool { steps, output, .. } = m.request(&ctx(src)).unwrap() else { panic!() };
+        assert_eq!((steps.len(), steps[0].1[0].as_str(), steps[1].1[0].as_str()), (2, "plan", "prune"));
+        assert_eq!(steps[0].1.last(), steps[1].1.get(2));
+        assert_eq!(output, PathBuf::from("M:/m/model-Q8_0-Ojon-Prune128.gguf"));
+    }
+
+    #[test]
+    fn low_bit_plan_reports_what_blocks_the_run() {
+        let dir = std::env::temp_dir().join(format!("ojon-lowbit-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("m.gguf");
+        std::fs::write(&src, b"gguf").unwrap();
+        let out = dir.join("m-Ojon-Trellis1.gguf");
+        let steps = vec![("ojon_table_pack_missing_tool".to_string(), vec![src.to_string_lossy().into_owned()])];
+        let v = tool_plan(TOOL_TRELLIS, &[src.clone(), dir.join("absent.bin")], &steps, &out, false).unwrap();
+        assert_eq!(v["run_ready"], false);
+        let problems: Vec<&str> = v["problems"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(problems.iter().any(|p| p.contains("not installed")));
+        assert!(problems.iter().any(|p| p.contains("absent.bin")));
+        assert!(v["summary"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("Quality is not checked")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
