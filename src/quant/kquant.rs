@@ -103,7 +103,16 @@ pub fn f16_to_f32(h: u16) -> f32 {
 /// Weighted least-squares affine quantizer for one 32-value group (ggml `make_qkx2_quants`).
 /// Returns `(scale, -min)`; the quantized levels land in `l`.
 #[allow(clippy::too_many_arguments)]
-fn make_qkx2(x: &[f32], weights: &[f32], nmax: i32, l: &mut [u8], laux: &mut [u8], rmin: f32, rdelta: f32, nstep: i32) -> (f32, f32) {
+fn make_qkx2(
+    x: &[f32],
+    weights: &[f32],
+    nmax: i32,
+    l: &mut [u8],
+    laux: &mut [u8],
+    rmin: f32,
+    rdelta: f32,
+    nstep: i32,
+) -> (f32, f32) {
     let n = x.len();
     let (mut min, mut max) = (x[0], x[0]);
     let mut sum_w = weights[0];
@@ -217,7 +226,10 @@ fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
     } else {
-        ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4))
+        (
+            (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
     }
 }
 
@@ -231,13 +243,26 @@ fn quantize_block_k45(x: &[f32], q5: bool, out: &mut [u8]) {
         for (w, v) in weights.iter_mut().zip(xs) {
             *w = av_x + v.abs();
         }
-        let (s, m) = make_qkx2(xs, &weights, nmax, &mut l[32 * j..32 * j + 32], &mut laux, rmin, 0.1, nstep);
+        let (s, m) = make_qkx2(
+            xs,
+            &weights,
+            nmax,
+            &mut l[32 * j..32 * j + 32],
+            &mut laux,
+            rmin,
+            0.1,
+            nstep,
+        );
         scales[j] = s;
         mins[j] = m;
     }
     let max_scale = scales.iter().cloned().fold(0.0f32, f32::max);
     let max_min = mins.iter().cloned().fold(0.0f32, f32::max);
-    let inv_scale = if max_scale > 0.0 { 63.0 / max_scale } else { 0.0 };
+    let inv_scale = if max_scale > 0.0 {
+        63.0 / max_scale
+    } else {
+        0.0
+    };
     let inv_min = if max_min > 0.0 { 63.0 / max_min } else { 0.0 };
     let mut sc = [0u8; 12];
     for j in 0..8 {
@@ -327,7 +352,11 @@ fn quantize_block_q6(x: &[f32], out: &mut [u8]) {
     for j in 0..16 {
         let d = d_all * sc[j] as f32;
         for ii in 0..16 {
-            let li = if d == 0.0 { 0 } else { nearest_int(x[16 * j + ii] / d).clamp(-32, 31) };
+            let li = if d == 0.0 {
+                0
+            } else {
+                nearest_int(x[16 * j + ii] / d).clamp(-32, 31)
+            };
             lq[16 * j + ii] = (li + 32) as u8;
         }
     }
@@ -337,15 +366,24 @@ fn quantize_block_q6(x: &[f32], out: &mut [u8]) {
             let q = |o: usize| lq[j + k + o];
             ql[chunk * 64 + k] = (q(0) & 0xF) | ((q(64) & 0xF) << 4);
             ql[chunk * 64 + k + 32] = (q(32) & 0xF) | ((q(96) & 0xF) << 4);
-            qh[chunk * 32 + k] = (q(0) >> 4) | ((q(32) >> 4) << 2) | ((q(64) >> 4) << 4) | ((q(96) >> 4) << 6);
+            qh[chunk * 32 + k] =
+                (q(0) >> 4) | ((q(32) >> 4) << 2) | ((q(64) >> 4) << 4) | ((q(96) >> 4) << 6);
         }
     }
 }
 
 /// Quantize one row (`x.len()` a multiple of 256) into `out` (`kind.row_bytes(x.len())` bytes).
 pub fn quantize_row(kind: KQuant, x: &[f32], out: &mut [u8]) {
-    assert!(x.len().is_multiple_of(QK_K) && out.len() == kind.row_bytes(x.len()), "row shape");
-    for (xb, ob) in x.as_chunks::<QK_K>().0.iter().zip(out.chunks_exact_mut(kind.block_bytes())) {
+    assert!(
+        x.len().is_multiple_of(QK_K) && out.len() == kind.row_bytes(x.len()),
+        "row shape"
+    );
+    for (xb, ob) in x
+        .as_chunks::<QK_K>()
+        .0
+        .iter()
+        .zip(out.chunks_exact_mut(kind.block_bytes()))
+    {
         match kind {
             KQuant::Q4K => quantize_block_k45(xb, false, ob),
             KQuant::Q5K => quantize_block_k45(xb, true, ob),
@@ -356,7 +394,10 @@ pub fn quantize_row(kind: KQuant, x: &[f32], out: &mut [u8]) {
 
 /// Inverse of [`quantize_row`], used by tests and parity checks.
 pub fn dequantize_row(kind: KQuant, data: &[u8], out: &mut [f32]) {
-    for (ob, yb) in data.chunks_exact(kind.block_bytes()).zip(out.as_chunks_mut::<QK_K>().0.iter_mut()) {
+    for (ob, yb) in data
+        .chunks_exact(kind.block_bytes())
+        .zip(out.as_chunks_mut::<QK_K>().0.iter_mut())
+    {
         match kind {
             KQuant::Q4K | KQuant::Q5K => dequant_k45(ob, kind == KQuant::Q5K, yb),
             KQuant::Q6K => dequant_q6(ob, yb),
@@ -368,15 +409,31 @@ fn dequant_k45(b: &[u8], q5: bool, y: &mut [f32]) {
     let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
     let dmin = f16_to_f32(u16::from_le_bytes([b[2], b[3]]));
     let sc = &b[4..16];
-    let (qh, qs) = if q5 { (&b[16..48], &b[48..176]) } else { (&b[0..0], &b[16..144]) };
+    let (qh, qs) = if q5 {
+        (&b[16..48], &b[48..176])
+    } else {
+        (&b[0..0], &b[16..144])
+    };
     let (mut u1, mut u2) = (1u8, 2u8);
     for (chunk, n) in (0..QK_K).step_by(64).enumerate() {
         let (s1, m1) = scale_min_k4(2 * chunk, sc);
         let (s2, m2) = scale_min_k4(2 * chunk + 1, sc);
-        let (d1, mm1, d2, mm2) = (d * s1 as f32, dmin * m1 as f32, d * s2 as f32, dmin * m2 as f32);
+        let (d1, mm1, d2, mm2) = (
+            d * s1 as f32,
+            dmin * m1 as f32,
+            d * s2 as f32,
+            dmin * m2 as f32,
+        );
         for l in 0..32 {
             let q = qs[chunk * 32 + l];
-            let (hi1, hi2) = if q5 { (if qh[l] & u1 != 0 { 16 } else { 0 }, if qh[l] & u2 != 0 { 16 } else { 0 }) } else { (0, 0) };
+            let (hi1, hi2) = if q5 {
+                (
+                    if qh[l] & u1 != 0 { 16 } else { 0 },
+                    if qh[l] & u2 != 0 { 16 } else { 0 },
+                )
+            } else {
+                (0, 0)
+            };
             y[n + l] = d1 * ((q & 0xF) as i32 + hi1) as f32 - mm1;
             y[n + l + 32] = d2 * ((q >> 4) as i32 + hi2) as f32 - mm2;
         }
@@ -388,7 +445,11 @@ fn dequant_k45(b: &[u8], q5: bool, y: &mut [f32]) {
 fn dequant_q6(b: &[u8], y: &mut [f32]) {
     let d = f16_to_f32(u16::from_le_bytes([b[208], b[209]]));
     for (chunk, n) in (0..QK_K).step_by(128).enumerate() {
-        let (ql, qh, sc) = (&b[chunk * 64..], &b[128 + chunk * 32..], &b[192 + chunk * 8..]);
+        let (ql, qh, sc) = (
+            &b[chunk * 64..],
+            &b[128 + chunk * 32..],
+            &b[192 + chunk * 8..],
+        );
         for l in 0..32 {
             let is = l / 16;
             let v = |lo: u8, shift: u32| ((lo | (((qh[l] >> shift) & 3) << 4)) as i32) - 32;
@@ -432,7 +493,11 @@ mod tests {
     #[test]
     fn roundtrip_error_orders_by_bit_width() {
         let x = sample(4096);
-        let (e4, e5, e6) = (rel_rmse(KQuant::Q4K, &x), rel_rmse(KQuant::Q5K, &x), rel_rmse(KQuant::Q6K, &x));
+        let (e4, e5, e6) = (
+            rel_rmse(KQuant::Q4K, &x),
+            rel_rmse(KQuant::Q5K, &x),
+            rel_rmse(KQuant::Q6K, &x),
+        );
         assert!(e4 < 0.12 && e5 < 0.06 && e6 < 0.03, "{e4} {e5} {e6}");
         assert!(e6 < e5 && e5 < e4);
     }
@@ -440,7 +505,9 @@ mod tests {
     #[test]
     fn constant_and_zero_rows_are_exact_or_zero() {
         for kind in [KQuant::Q4K, KQuant::Q5K, KQuant::Q6K] {
-            assert!(rel_rmse(kind, &vec![0.0; 256]).is_nan() || rel_rmse(kind, &vec![0.0; 256]) == 0.0);
+            assert!(
+                rel_rmse(kind, &vec![0.0; 256]).is_nan() || rel_rmse(kind, &vec![0.0; 256]) == 0.0
+            );
             assert!(rel_rmse(kind, &vec![0.5; 256]) < 0.02);
         }
     }

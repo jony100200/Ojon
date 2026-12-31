@@ -19,10 +19,18 @@ pub enum LowBit {
 
 impl LowBit {
     pub fn block_bytes(self) -> usize {
-        if self == Self::Q2K { 84 } else { 110 }
+        if self == Self::Q2K {
+            84
+        } else {
+            110
+        }
     }
     pub fn ggml_type(self) -> u32 {
-        if self == Self::Q2K { 10 } else { 11 }
+        if self == Self::Q2K {
+            10
+        } else {
+            11
+        }
     }
 }
 
@@ -77,20 +85,44 @@ pub struct Pool {
 
 impl Pool {
     /// Matrices that read the layer's shared input.
-    pub const INPUT: Self = Self { half: 1200.0, cap: 1.0, off_diagonal: 1.0, damp: 0.03 };
+    pub const INPUT: Self = Self {
+        half: 1200.0,
+        cap: 1.0,
+        off_diagonal: 1.0,
+        damp: 0.03,
+    };
     /// Matrices behind an expert's own nonlinearity: borrowed statistics are only a likeness there.
-    pub const HIDDEN: Self = Self { half: 500.0, cap: 0.5, off_diagonal: 0.5, damp: 0.01 };
+    pub const HIDDEN: Self = Self {
+        half: 500.0,
+        cap: 0.5,
+        off_diagonal: 0.5,
+        damp: 0.01,
+    };
 
     /// Blend two second-moment matrices, each brought to mean diagonal 1 first.
     pub fn blend(&self, shared: &[f32], own: &[f32], tokens: usize, n: usize) -> Vec<f32> {
         let inv_mean = |h: &[f32]| {
             let s: f32 = (0..n).map(|i| h[i * n + i]).sum();
-            if s > 0.0 { n as f32 / s } else { 0.0 }
+            if s > 0.0 {
+                n as f32 / s
+            } else {
+                0.0
+            }
         };
         let (gs, go) = (inv_mean(shared), inv_mean(own));
         let c = tokens as f32;
-        let m = if go == 0.0 { 0.0 } else if gs == 0.0 { 1.0 } else { self.cap * c / (c + self.half) };
-        let mut h: Vec<f32> = shared.iter().zip(own).map(|(s, o)| self.off_diagonal * ((1.0 - m) * gs * s + m * go * o)).collect();
+        let m = if go == 0.0 {
+            0.0
+        } else if gs == 0.0 {
+            1.0
+        } else {
+            self.cap * c / (c + self.half)
+        };
+        let mut h: Vec<f32> = shared
+            .iter()
+            .zip(own)
+            .map(|(s, o)| self.off_diagonal * ((1.0 - m) * gs * s + m * go * o))
+            .collect();
         for i in 0..n {
             h[i * n + i] = h[i * n + i] / self.off_diagonal + self.damp;
         }
@@ -117,7 +149,8 @@ impl Factor {
             d[j] = (h[j * n + j] - dot(&u[j * n..][rest.clone()], &v[rest.clone()])).max(1e-9);
             u[j * n + j] = 1.0;
             for i in 0..j {
-                u[i * n + j] = (h[i * n + j] - dot(&u[i * n..][rest.clone()], &v[rest.clone()])) / d[j];
+                u[i * n + j] =
+                    (h[i * n + j] - dot(&u[i * n..][rest.clone()], &v[rest.clone()])) / d[j];
             }
         }
         Self { n, u, d }
@@ -131,14 +164,23 @@ fn fit_scales(kind: LowBit, t: &[f32], w: &[f32], out: &mut [u8]) -> ([f32; 16],
         let (t, w) = (&t[16 * g..][..16], &w[16 * g..][..16]);
         let mut best = f32::INFINITY;
         let mut keep = |s: f32, a: f32, levels: (f32, f32)| {
-            let err: f32 = t.iter().zip(w).map(|(t, w)| { let e = t - a - s * level(*t, s_or(s), a, levels); w * e * e }).sum();
+            let err: f32 = t
+                .iter()
+                .zip(w)
+                .map(|(t, w)| {
+                    let e = t - a - s * level(*t, s_or(s), a, levels);
+                    w * e * e
+                })
+                .sum();
             if err < best {
                 (best, step[g], low[g]) = (err, s, a);
             }
         };
         match kind {
             LowBit::Q3K => {
-                let peak = t.iter().fold(0.0f32, |m, &v| if v.abs() > m.abs() { v } else { m });
+                let peak = t
+                    .iter()
+                    .fold(0.0f32, |m, &v| if v.abs() > m.abs() { v } else { m });
                 for f in [1.0, 0.93, 0.86, 0.79, 0.72, 0.65, 0.58f32] {
                     let s = s_or(peak / -4.0 * f);
                     let (mut a, mut b) = (0.0f32, 1e-30f32);
@@ -151,7 +193,9 @@ fn fit_scales(kind: LowBit, t: &[f32], w: &[f32], out: &mut [u8]) -> ([f32; 16],
                 }
             }
             LowBit::Q2K => {
-                let (lo, hi) = t.iter().fold((0.0f32, f32::NEG_INFINITY), |(l, h), &v| (l.min(v), h.max(v)));
+                let (lo, hi) = t.iter().fold((0.0f32, f32::NEG_INFINITY), |(l, h), &v| {
+                    (l.min(v), h.max(v))
+                });
                 let sw = w.iter().sum::<f32>().max(1e-30);
                 let mt = t.iter().zip(w).map(|(t, w)| t * w).sum::<f32>() / sw;
                 for f in [1.0, 0.92, 0.84, 0.76, 0.68, 0.6f32] {
@@ -189,7 +233,9 @@ fn fit_scales(kind: LowBit, t: &[f32], w: &[f32], out: &mut [u8]) -> ([f32; 16],
             put(&mut low, -1.0, 4, 82);
         }
         LowBit::Q3K => {
-            let peak = step.iter().fold(0.0f32, |m, &v| if v.abs() > m.abs() { v } else { m });
+            let peak = step
+                .iter()
+                .fold(0.0f32, |m, &v| if v.abs() > m.abs() { v } else { m });
             let unit = peak / -32.0;
             let half = f32_to_f16(unit);
             out[108..110].copy_from_slice(&half.to_le_bytes());
@@ -206,7 +252,11 @@ fn fit_scales(kind: LowBit, t: &[f32], w: &[f32], out: &mut [u8]) -> ([f32; 16],
 }
 
 fn s_or(s: f32) -> f32 {
-    if s == 0.0 { 1.0 } else { s }
+    if s == 0.0 {
+        1.0
+    } else {
+        s
+    }
 }
 
 fn level(t: f32, step: f32, low: f32, (min, max): (f32, f32)) -> f32 {
@@ -216,11 +266,17 @@ fn level(t: f32, step: f32, low: f32, (min, max): (f32, f32)) -> f32 {
 /// Round `w` (rows × n, n a multiple of 256) into `out`; returns the weights the engine will read back.
 pub fn quantize(kind: LowBit, w: &[f32], f: &Factor, out: &mut [u8]) -> Vec<f32> {
     let (n, bytes) = (f.n, kind.block_bytes());
-    assert!(n.is_multiple_of(QK_K) && w.len().is_multiple_of(n) && out.len() == w.len() / QK_K * bytes);
+    assert!(
+        n.is_multiple_of(QK_K) && w.len().is_multiple_of(n) && out.len() == w.len() / QK_K * bytes
+    );
     out.fill(0);
     let mut back = vec![0.0f32; w.len()];
     let mut e = vec![0.0f32; n];
-    for ((w, back), out) in w.chunks_exact(n).zip(back.chunks_exact_mut(n)).zip(out.chunks_exact_mut(n / QK_K * bytes)) {
+    for ((w, back), out) in w
+        .chunks_exact(n)
+        .zip(back.chunks_exact_mut(n))
+        .zip(out.chunks_exact_mut(n / QK_K * bytes))
+    {
         for (b, out) in out.chunks_exact_mut(bytes).enumerate() {
             let c0 = b * QK_K;
             let mut t = [0.0f32; QK_K];
@@ -237,7 +293,11 @@ pub fn quantize(kind: LowBit, w: &[f32], f: &Factor, out: &mut [u8]) -> Vec<f32>
                 };
                 back[c0 + j] = a + s * q;
                 e[c0 + j] = w[c0 + j] - back[c0 + j];
-                axpy(e[c0 + j], &f.u[(c0 + j) * n + c0 + j + 1..][..QK_K - 1 - j], &mut t[j + 1..]);
+                axpy(
+                    e[c0 + j],
+                    &f.u[(c0 + j) * n + c0 + j + 1..][..QK_K - 1 - j],
+                    &mut t[j + 1..],
+                );
                 let (at, l) = (j / 128 * 32 + j % 32, j % 128 / 32 * 2);
                 match kind {
                     LowBit::Q2K => out[16 + at] |= (q as u8) << l,
@@ -299,8 +359,14 @@ mod tests {
         let f = Factor::new(&h, n);
         for i in 0..n {
             for j in 0..n {
-                let got: f32 = (0..n).map(|k| f.u[i * n + k] * f.d[k] * f.u[j * n + k]).sum();
-                assert!((got - h[i * n + j]).abs() < 1e-2, "{i},{j}: {got} vs {}", h[i * n + j]);
+                let got: f32 = (0..n)
+                    .map(|k| f.u[i * n + k] * f.d[k] * f.u[j * n + k])
+                    .sum();
+                assert!(
+                    (got - h[i * n + j]).abs() < 1e-2,
+                    "{i},{j}: {got} vs {}",
+                    h[i * n + j]
+                );
             }
         }
     }
@@ -316,16 +382,29 @@ mod tests {
         for kind in [LowBit::Q2K, LowBit::Q3K] {
             let mut out = vec![0u8; 4 * kind.block_bytes()];
             let back = quantize(kind, &w, &f, &mut out);
-            for (b, y) in out.chunks_exact(kind.block_bytes()).zip(back.as_chunks::<256>().0.iter()) {
+            for (b, y) in out
+                .chunks_exact(kind.block_bytes())
+                .zip(back.as_chunks::<256>().0.iter())
+            {
                 let half = |i: usize| f16_to_f32(u16::from_le_bytes([b[i], b[i + 1]]));
                 for (j, y) in y.iter().enumerate() {
                     let (g, at, l) = (j / 16, j / 128 * 32 + j % 32, j % 128 / 32 * 2);
                     let v = match kind {
-                        LowBit::Q2K => half(80) * (b[g] & 15) as f32 * ((b[16 + at] >> l) & 3) as f32 - half(82) * (b[g] >> 4) as f32,
+                        LowBit::Q2K => {
+                            half(80) * (b[g] & 15) as f32 * ((b[16 + at] >> l) & 3) as f32
+                                - half(82) * (b[g] >> 4) as f32
+                        }
                         LowBit::Q3K => {
-                            let s = ((b[96 + g % 8] >> (4 * (g / 8))) & 15) | (((b[104 + g % 4] >> (2 * (g / 4))) & 3) << 4);
-                            let high = if (b[j % 32] >> (j / 32)) & 1 == 1 { 0 } else { 4 };
-                            half(108) * (s as i32 - 32) as f32 * (((b[32 + at] >> l) & 3) as i32 - high) as f32
+                            let s = ((b[96 + g % 8] >> (4 * (g / 8))) & 15)
+                                | (((b[104 + g % 4] >> (2 * (g / 4))) & 3) << 4);
+                            let high = if (b[j % 32] >> (j / 32)) & 1 == 1 {
+                                0
+                            } else {
+                                4
+                            };
+                            half(108)
+                                * (s as i32 - 32) as f32
+                                * (((b[32 + at] >> l) & 3) as i32 - high) as f32
                         }
                     };
                     assert!((v - y).abs() < 1e-6, "{kind:?} value {j}: {v} vs {y}");
@@ -339,15 +418,35 @@ mod tests {
         let (n, rows, mut r) = (256, 24, Rng(3));
         let load: Vec<f32> = (0..60 * n).map(|_| r.next()).collect();
         let w: Vec<f32> = (0..rows * n).map(|_| r.next()).collect();
-        let (all, own, test) = (tokens(2000, n, &mut r, &load), tokens(20, n, &mut r, &load), tokens(300, n, &mut r, &load));
+        let (all, own, test) = (
+            tokens(2000, n, &mut r, &load),
+            tokens(20, n, &mut r, &load),
+            tokens(300, n, &mut r, &load),
+        );
         let (hs, ho) = (gram(&all, n, &[]), gram(&own, n, &[]));
         for kind in [LowBit::Q2K, LowBit::Q3K] {
             let mut out = vec![0u8; rows * kind.block_bytes()];
-            let mut score = |h: Vec<f32>| output_error(&w, &quantize(kind, &w, &Factor::new(&h, n), &mut out), &test, n);
+            let mut score = |h: Vec<f32>| {
+                output_error(
+                    &w,
+                    &quantize(kind, &w, &Factor::new(&h, n), &mut out),
+                    &test,
+                    n,
+                )
+            };
             let mut diagonal = Pool::INPUT.blend(&hs, &ho, 20, n);
-            (0..n * n).filter(|i| i % (n + 1) != 0).for_each(|i| diagonal[i] = 0.0);
-            let (plain, scarce, pooled) = (score(diagonal), score(Pool::INPUT.blend(&ho, &ho, 20, n)), score(Pool::INPUT.blend(&hs, &ho, 20, n)));
-            assert!(pooled < 0.8 * plain && pooled < 0.8 * scarce, "{kind:?}: pooled {pooled}, plain {plain}, own only {scarce}");
+            (0..n * n)
+                .filter(|i| i % (n + 1) != 0)
+                .for_each(|i| diagonal[i] = 0.0);
+            let (plain, scarce, pooled) = (
+                score(diagonal),
+                score(Pool::INPUT.blend(&ho, &ho, 20, n)),
+                score(Pool::INPUT.blend(&hs, &ho, 20, n)),
+            );
+            assert!(
+                pooled < 0.8 * plain && pooled < 0.8 * scarce,
+                "{kind:?}: pooled {pooled}, plain {plain}, own only {scarce}"
+            );
         }
     }
 }

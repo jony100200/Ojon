@@ -728,6 +728,7 @@ fn tool_plan(tool: usize, inputs: &[PathBuf], steps: &[(String, Vec<String>)], o
     if free.is_some_and(|f| f < source_bytes) {
         problems.push(format!("Not enough free space next to the output (needs up to {})", gib(source_bytes)));
     }
+    let free_unknown = free.is_none();
     problems.dedup();
     let blocker = problems.first().cloned();
     let mut summary = vec![
@@ -736,6 +737,9 @@ fn tool_plan(tool: usize, inputs: &[PathBuf], steps: &[(String, Vec<String>)], o
     ];
     for (program, args) in steps {
         summary.push(format!("Runs {program} {}", args.first().map(String::as_str).filter(|a| !a.contains(['/', '\\'])).unwrap_or("")).trim_end().to_string());
+    }
+    if free_unknown {
+        summary.push(format!("Warning: free disk space could not be checked (needs up to {})", gib(source_bytes)));
     }
     summary.push("Quality is not checked here: test the new file (Test model, or Tools → KLD) before you rely on it".into());
     Ok(json!({"method":"lowbit","tool":TOOLS[tool],"output":output,"source_bytes":source_bytes,"free_output_volume_bytes":free,
@@ -788,6 +792,34 @@ fn pick_best_result(mut value: Value) -> Value {
     value
 }
 
+fn mixed_output_path(doc: &Value) -> io::Result<PathBuf> {
+    let raw = doc["output"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        .ok_or_else(|| io::Error::other("mixed quant receipt is missing a valid output path"))?;
+    let path = PathBuf::from(raw);
+    if !path.is_file() {
+        return Err(io::Error::other(format!("mixed quant receipt output does not exist: {}", plain(&path))));
+    }
+    Ok(path)
+}
+
+fn mixed_result(doc: &Value, output: &Path, receipt: &Path, recipe_name: &str, elapsed_secs: f64) -> Value {
+    let bytes = doc["output_bytes"].as_u64().unwrap_or(0);
+    let src_bytes = doc["source_bytes"].as_u64().unwrap_or(0);
+    let kld = doc["verification"]["kld"]["mean"].as_f64();
+    let pass = doc["verification"]["measured_within_budget"].as_bool();
+    let status = match pass { Some(true) => "PASS", Some(false) => "FAIL", None => "NOT_RUN" };
+    json!({"accepted": pass == Some(true), "task_quality_test": status, "output": output, "output_bytes": bytes, "receipt": receipt,
+        "headline": match pass {
+            Some(true) => "Mixed quant done: quality check passed",
+            Some(false) => "Mixed quant done: quality check FAILED (try a bigger recipe)",
+            None => "Mixed quant done; quality check NOT RUN",
+        },
+        "summary":[format!("Output: {}", plain(output)),
+            format!("Size: {} (source {}, {:.0}%)", gib(bytes), gib(src_bytes), bytes as f64 * 100.0 / src_bytes.max(1) as f64),
+            match kld { Some(k) => format!("Quality: mean KLD {k:.4} vs the source (pass <= {MIXED_PASS_KLD})"), None => "Quality: not measured (NOT_RUN)".into() },
+            format!("Recipe {recipe_name}; built in {:.0} min; receipt {}", elapsed_secs / 60.0, plain(receipt))]})
+}
+
 /// Execute an approved plan. Subprocesses stop on cancel; PQ25 checks between batches.
 pub fn run(req: &MethodRequest, log: &mut dyn FnMut(&str)) -> io::Result<Value> {
     match req {
@@ -823,6 +855,7 @@ pub fn run(req: &MethodRequest, log: &mut dyn FnMut(&str)) -> io::Result<Value> 
         MethodRequest::Pq25 { job, start, base_book, residual_book, gram } => {
             let table = locate_ple_q5_table(&job.source)?;
             let job = PleEncodeJob { offset: table.offset + start * PLE_SOURCE_ROW_BYTES, ..job.clone() };
+            job.validate()?;
             let encoder = load_ple_encoder(base_book, residual_book, gram)?;
             let report = encode_ple_range(&encoder, &job, |line| log(line), ojon_backend::is_job_cancelled)?;
             Ok(json!({"accepted":true,"output":job.output,"output_bytes":report.bytes,"rows":job.rows,"head":job.head,
@@ -847,19 +880,10 @@ pub fn run(req: &MethodRequest, log: &mut dyn FnMut(&str)) -> io::Result<Value> 
             let receipt = ojon_backend::recipe_run::apply_recipe(source, &work, recipe, quantizer, imatrix.as_deref(), threads(),
                 settings.as_ref().map(|s| (s, MIXED_PASS_KLD)), |line| log(line))?;
             let doc: Value = serde_json::from_slice(&std::fs::read(&receipt)?).map_err(io::Error::other)?;
-            let built = PathBuf::from(doc["output"].as_str().unwrap_or_default());
+            let built = mixed_output_path(&doc)?;
             std::fs::rename(&built, output)?;
             let _ = std::fs::remove_file(work.join("reference.logits"));
-            let bytes = doc["output_bytes"].as_u64().unwrap_or(0);
-            let src_bytes = doc["source_bytes"].as_u64().unwrap_or(0);
-            let kld = doc["verification"]["kld"]["mean"].as_f64();
-            let pass = doc["verification"]["measured_within_budget"].as_bool();
-            Ok(json!({"accepted": pass.unwrap_or(true), "output": output, "output_bytes": bytes, "receipt": receipt,
-                "headline": match pass { Some(true) => "Mixed quant done: quality check passed", Some(false) => "Mixed quant done: quality check FAILED (try a bigger recipe)", None => "Mixed quant done (not quality-checked)" },
-                "summary":[format!("Output: {}", plain(output)),
-                    format!("Size: {} (source {}, {:.0}%)", gib(bytes), gib(src_bytes), bytes as f64 * 100.0 / src_bytes.max(1) as f64),
-                    match kld { Some(k) => format!("Quality: mean KLD {k:.4} vs the source (pass <= {MIXED_PASS_KLD})"), None => "Quality: not measured".into() },
-                    format!("Recipe {recipe_name}; built in {:.0} min; receipt {}", started.elapsed().as_secs_f64() / 60.0, plain(&receipt))]}))
+            Ok(mixed_result(&doc, output, &receipt, recipe_name, started.elapsed().as_secs_f64()))
         }
         MethodRequest::Tool { tool, copy_first, steps, output, output_is_folder, .. } => tool_run(*tool, copy_first, steps, output, *output_is_folder, log),
     }
@@ -1000,5 +1024,20 @@ mod tests {
         assert!(v["headline"].as_str().unwrap().contains("hybrid-a"));
         assert!(v["summary"][1].as_str().unwrap().contains("decode too slow"));
         assert_eq!(pick_best_result(json!({"recommendation":null}))["accepted"], false);
+    }
+
+    #[test]
+    fn mixed_result_blocks_untested_and_rejects_missing_output() {
+        let out = Path::new("out.gguf");
+        let rec = Path::new("receipt.json");
+        let untested = mixed_result(&json!({"output_bytes": 500, "source_bytes": 1000}), out, rec, "r", 60.0);
+        assert_eq!(untested["accepted"], false);
+        assert_eq!(untested["task_quality_test"], "NOT_RUN");
+        let failed = mixed_result(&json!({"verification":{"measured_within_budget": false}}), out, rec, "r", 60.0);
+        assert_eq!((failed["accepted"].as_bool(), failed["task_quality_test"].as_str()), (Some(false), Some("FAIL")));
+        let passed = mixed_result(&json!({"verification":{"measured_within_budget": true}}), out, rec, "r", 60.0);
+        assert_eq!((passed["accepted"].as_bool(), passed["task_quality_test"].as_str()), (Some(true), Some("PASS")));
+        assert!(mixed_output_path(&json!({})).is_err());
+        assert!(mixed_output_path(&json!({"output": ""})).is_err());
     }
 }
