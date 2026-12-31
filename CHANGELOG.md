@@ -32,6 +32,9 @@ All notable changes to Ojon. Dates are release dates; sizes and scores in exampl
 - **Desktop: Kathamo updated** to the current framework (Performance and Visual Motion updates, buttons sized to their labels); Tools and Backends & Setup cards no longer spill text or buttons outside their frames; a test now draws every main screen.
 - **LLM evaluation turns thinking off on newer chat templates** (`enable_thinking=false` alongside `/no_think`), so
   Qwen3.5-class models answer instead of thinking until the token limit.
+- **Clamped-E8 lattice and WHT-32 codecs** (`ojon_backend::quant::lattice_codec`): orthonormal 32-wide
+  Walsh-Hadamard transform, lossless 32-bit rANS coding, and clamped 8D `E8` coset-parity quantization
+  (`{-3..=+3}` coordinates for direct 3-bit bit-planar GPU execution), verified by round-trip unit tests.
 ### Experimental
 - Output-aware alignment before rounding (`ojon_ldlq --cross`). Not recommended yet: the layer-by-layer version is still to come.
 ### Since 0.3.0 (already on main)

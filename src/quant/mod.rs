@@ -11,6 +11,7 @@ pub mod exl3;
 pub mod expert_prune;
 pub mod kld;
 pub mod kquant;
+pub mod lattice_codec;
 pub mod grams;
 pub mod ldlq_grid;
 pub mod packed;
