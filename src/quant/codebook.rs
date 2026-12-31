@@ -115,7 +115,7 @@ fn pick(rows: &Rows, levels: &[f32; 3], x: &[f32], heat: &[f32], scale: f32) -> 
 /// The least-squares scale of a group whose rows are chosen: (Σ heat·x·q, Σ heat·q²).
 fn fit(rows: &Rows, levels: &[f32; 3], picks: &[Pick], x: &[f32], heat: &[f32]) -> (f32, f32) {
     let (mut a, mut b) = (0.0, 0.0);
-    for ((p, x), h) in picks.iter().zip(x.chunks_exact(ROW)).zip(heat.chunks_exact(ROW)) {
+    for ((p, x), h) in picks.iter().zip(x.as_chunks::<ROW>().0).zip(heat.as_chunks::<ROW>().0) {
         for ((&c, x), h) in rows.codes[usize::from(p.row)].iter().zip(x).zip(h) {
             let q = levels[usize::from(c)];
             a += h * x * q;
@@ -132,15 +132,15 @@ struct Group {
 }
 
 fn choose(rows: &Rows, levels: &[f32; 3], x: &[f32], heat: &[f32], scale: f32) -> Vec<Pick> {
-    x.chunks_exact(ROW).zip(heat.chunks_exact(ROW)).map(|(x, h)| pick(rows, levels, x, h, scale)).collect()
+    x.as_chunks::<ROW>().0.iter().zip(heat.as_chunks::<ROW>().0).map(|(x, h)| pick(rows, levels, x, h, scale)).collect()
 }
 
 /// Encodes `x` (a multiple of 256 weights, one row) into `out`.
 pub fn encode_row(book: Book, x: &[f32], heat: &[f32], out: &mut [u8]) {
     assert!(x.len().is_multiple_of(BLOCK) && x.len() == heat.len() && out.len() == x.len() / BLOCK * book.block_bytes());
     for ((x, heat), out) in x
-        .chunks_exact(BLOCK)
-        .zip(heat.chunks_exact(BLOCK))
+        .as_chunks::<BLOCK>().0.iter()
+        .zip(heat.as_chunks::<BLOCK>().0)
         .zip(out.chunks_exact_mut(book.block_bytes()))
     {
         encode_block(book, x, heat, out);
@@ -154,7 +154,7 @@ fn encode_block(book: Book, x: &[f32], heat: &[f32], out: &mut [u8]) {
     let mut size: [f32; BLOCK] = x.try_into().expect("block");
     let mut minus = [0u8; BLOCK / ROW];
     if book != Book::Iq1S {
-        for ((x, h), minus) in size.as_chunks_mut::<ROW>().0.iter_mut().zip(heat.chunks_exact(ROW)).zip(&mut minus) {
+        for ((x, h), minus) in size.as_chunks_mut::<ROW>().0.iter_mut().zip(heat.as_chunks::<ROW>().0).zip(&mut minus) {
             for (i, x) in x.iter_mut().enumerate() {
                 *minus |= u8::from(*x < 0.0) << i;
                 *x = x.abs();
@@ -226,7 +226,7 @@ fn encode_block(book: Book, x: &[f32], heat: &[f32], out: &mut [u8]) {
     let row = |r: usize| stored[r * ROW / group].2[r % (group / ROW)].row;
     match book {
         Book::Iq2Xxs => {
-            for (g, out) in out.chunks_exact_mut(8).enumerate() {
+            for (g, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 let mut high = (stored[g].0 as u32) << 28;
                 for k in 0..4 {
                     out[k] = row(4 * g + k) as u8;

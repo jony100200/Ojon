@@ -821,6 +821,9 @@ pub fn unpack(input: &Path, output: &Path) -> io::Result<PathBuf> {
     Ok(output)
 }
 #[cfg(test)]
+#[path = "packed_reference.rs"]
+mod reference;
+#[cfg(test)]
 mod tests {
     use super::*;
     struct Temp(PathBuf);

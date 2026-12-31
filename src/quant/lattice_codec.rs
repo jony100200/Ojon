@@ -47,7 +47,7 @@ pub fn wht32_inplace(x: &mut [f32]) {
         "wht32_inplace requires length divisible by 32"
     );
     let inv = 1.0 / 32f32.sqrt();
-    for block in x.chunks_exact_mut(32) {
+    for block in x.as_chunks_mut::<32>().0 {
         macro_rules! stage {
             ($step:expr) => {
                 for chunk in block.chunks_exact_mut(2 * $step) {
@@ -289,7 +289,7 @@ fn pack_bits_7(vals: &[u8]) -> Vec<u8> {
 /// incorporates the `0.5` E8 half-step factor so dequantization is simply
 /// `(sym as i32 - 3) as f32 * log_scale_lut()[scale]`.
 pub fn encode_clamped_e8(w: &[f32], block_size: usize, step_mult: f32) -> (Vec<u8>, Vec<u8>) {
-    assert!(block_size > 0 && block_size % 8 == 0 && w.len() % block_size == 0);
+    assert!(block_size > 0 && block_size.is_multiple_of(8) && w.len().is_multiple_of(block_size));
     let n_blk = w.len() / block_size;
     let table = log_scale_lut();
     let mut scales = vec![0u8; n_blk];
@@ -309,7 +309,7 @@ pub fn encode_clamped_e8(w: &[f32], block_size: usize, step_mult: f32) -> (Vec<u
         let step = table[quantize_log_scale(rms * step_mult) as usize];
         let mut xy = 0.0f32;
         let mut yy = 0.0f32;
-        for ch in blk.chunks_exact(8) {
+        for ch in blk.as_chunks::<8>().0 {
             let mut xs = [0f32; 8];
             for i in 0..8 {
                 xs[i] = ch[i] / step;
@@ -389,7 +389,7 @@ pub fn encode_clamped_e8(w: &[f32], block_size: usize, step_mult: f32) -> (Vec<u
 
 /// Decode `n` symbols in `0..=6` (representing `{-3..=+3}`) from an [`encode_clamped_e8`] payload.
 pub fn decode_clamped_e8_syms(pay: &[u8], n: usize) -> Result<Vec<u8>, &'static str> {
-    if n % 8 != 0 || pay.len() < 24 {
+    if !n.is_multiple_of(8) || pay.len() < 24 {
         return Err("invalid clamped-E8 payload header or length");
     }
     let mut lens = [0usize; 6];
@@ -536,7 +536,7 @@ mod tests {
         let syms = decode_clamped_e8_syms(&pay, w.len()).unwrap();
         assert_eq!(syms.len(), w.len());
         // Verify every decoded 8-vector satisfies E8 doubled-coordinate parity (sum % 4 == 0)
-        for ch in syms.chunks_exact(8) {
+        for ch in syms.as_chunks::<8>().0 {
             let p: [i32; 8] = std::array::from_fn(|i| ch[i] as i32 - 3);
             assert!(p.iter().all(|&v| (-3..=3).contains(&v)));
             let all_even = p.iter().all(|&v| (v & 1) == 0);
