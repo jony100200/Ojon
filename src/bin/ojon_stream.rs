@@ -1,6 +1,13 @@
 //! ojon_stream plan ORG/MODEL DIR GB [GB...]     read the headers of a model on Hugging Face and share out the bits
 //! ojon_stream run DIR [--threads N] [--shards N] fetch, squeeze, check and delete, one file after another
 //! ojon_stream check DIR                         read every finished layer again and compare it with its record
+//! ojon_stream local MODEL.gguf FRAME.gguf DIR GB [GB...]
+//!                                               plan from a GGUF (or its first part) already on this computer; `run`
+//!                                               then only reads it. FRAME: the same model with everything else done
+//! ojon_stream trial DIR FRAME.gguf GB OUT.gguf  FRAME with the squeezed experts unpacked to Q8_0, so that any
+//!                                               llama.cpp can measure a mix before an engine reads it. Large; delete it
+//! ojon_stream pack DIR FRAME.gguf GB OUT.gguf   the finished model: FRAME with the squeezed experts of that size, as
+//!                                               they are in DIR/layer-NN.gguf but each only once
 //!
 //! Squeezes a mixture-of-experts model that is too large to keep: at no time are more than three of its files here.
 //! DIR/work holds importance matrices (*.imatrix.gguf); they tell how often each expert is used and which inputs
@@ -9,8 +16,9 @@
 //! numbers in blk.N.experts.FORMAT); all other tensors are kept as they are in DIR/rest-NNNNN.safetensors.
 //! A stopped run goes on where it was. Needs `curl`.
 use ojon_backend::core::resource::free_disk;
-use ojon_backend::gguf::{inspect_gguf, inspect_gguf_tensors};
+use ojon_backend::gguf::{ggml_type_block_info, ggml_type_name, inspect_gguf, inspect_gguf_tensors, GgufTensor};
 use ojon_backend::quant::codebook::{decode_row, encode_row, Book};
+use ojon_backend::quant::kquant::{dequantize_row, f16_to_f32, f32_to_f16, KQuant};
 use ojon_backend::quant::pio::{read_exact_at, write_all_at};
 use ojon_backend::quant::pooled::{decode_q3k, quantize_alone, LowBit};
 use serde_json::{json, Map, Value};
@@ -273,10 +281,14 @@ fn plan(repo: &str, dir: &Path, sizes: &[f64]) -> io::Result<()> {
     if v["repo"] != repo {
         return Err(bad("this folder belongs to another model"));
     }
-    let (source, matrices) = (Source::open(&v)?, matrices(dir)?);
-    let layers = source.layers();
-    let is_expert = |n: &str| expert_of(n).is_some();
-    let rest: f64 = source.tensors.iter().filter(|(n, _)| !is_expert(n)).map(|(_, t)| t.bytes as f64).sum();
+    let source = Source::open(&v)?;
+    let rest = source.tensors.iter().filter(|(n, _)| expert_of(n).is_none()).map(|(_, t)| t.bytes as f64).sum();
+    share(&source, rest, repo, dir, sizes)
+}
+
+/// Shares out the bits for every size asked for and writes plan.json. `rest`: bytes of everything that is no expert.
+fn share(source: &Source, rest: f64, repo: &str, dir: &Path, sizes: &[f64]) -> io::Result<()> {
+    let (layers, matrices) = (source.layers(), matrices(dir)?);
     let (mut shares, mut weights) = (Vec::new(), 0.0);
     for (&layer, &(experts, _)) in &layers {
         shares.extend(habits(&matrices, layer, experts)?.share);
@@ -301,6 +313,274 @@ fn plan(repo: &str, dir: &Path, sizes: &[f64]) -> io::Result<()> {
     let all: f64 = wanted.iter().flatten().map(|&f| FORMATS[f].2 / 8.0 * weights).sum::<f64>() + rest;
     println!("all sizes together on disk: {:.1} GB", all / 1e9);
     write_json(&dir.join("plan.json"), &json!({"repo": repo, "formats": FORMATS.map(|f| f.0), "sizes": made}))
+}
+
+/// Bytes of a tensor in a GGUF file.
+fn stored(t: &GgufTensor) -> io::Result<u64> {
+    let (block, bytes) = ggml_type_block_info(t.storage_type).ok_or_else(|| bad(format!("{}: unknown type", t.name)))?;
+    Ok(t.elements / block * bytes)
+}
+
+/// The layer and part of a tensor that holds all experts of a layer.
+fn pool_of(name: &str) -> Option<(usize, &'static str)> {
+    let (layer, rest) = name.strip_prefix("blk.")?.split_once(".ffn_")?;
+    let part = PARTS.into_iter().find(|p| rest.strip_prefix(p) == Some("_exps.weight"))?;
+    Some((layer.parse().ok()?, part))
+}
+
+/// Plans from a GGUF on this computer. Layers without statistics stay as they are in the frame.
+fn plan_local(model: &str, frame: &str, dir: &Path, sizes: &[f64]) -> io::Result<()> {
+    let known: Vec<_> = inspect_gguf_tensors(&matrices(dir)?[0])?;
+    let known = |l: usize| known.iter().any(|t| t.name == format!("blk.{l}.ffn_gate_exps.weight.counts"));
+    let parts = usize::from(inspect_gguf(Path::new(model))?.split_count.unwrap_or(1).max(1));
+    let mut shards = Vec::new();
+    for i in 1..=parts {
+        let path = model.replace(&format!("-00001-of-{parts:05}"), &format!("-{i:05}-of-{parts:05}"));
+        let data = inspect_gguf(Path::new(&path))?.data_offset;
+        let mut head = Map::new();
+        for t in inspect_gguf_tensors(Path::new(&path))? {
+            let Some((layer, part)) = pool_of(&t.name).filter(|(l, _)| known(*l)) else { continue };
+            let one = stored(&t)? / t.shape[2];
+            for e in 0..t.shape[2] {
+                let at = t.relative_offset + e * one;
+                let v = json!({"dtype": ggml_type_name(t.storage_type), "shape": [t.shape[1], t.shape[0]], "data_offsets": [at, at + one]});
+                head.insert(format!("model.layers.{layer}.mlp.experts.{e}.{part}_proj.weight"), v);
+            }
+        }
+        shards.push(json!({"name": path, "size": 0, "sha256": "", "data": data, "head": head}));
+    }
+    let v = json!({"repo": model, "local": true, "url": "", "shards": shards});
+    write_json(&dir.join("work/source.json"), &v)?;
+    let mut rest = 0;
+    for t in inspect_gguf_tensors(Path::new(frame))? {
+        if pool_of(&t.name).is_none_or(|(l, _)| !known(l)) {
+            rest += stored(&t)?;
+        }
+    }
+    share(&Source::open(&v)?, rest as f64, model, dir, sizes)
+}
+
+/// Bits of every expert, per size and layer, as plan.json has them.
+fn planned(plan: &Value, layers: &BTreeMap<usize, (usize, BTreeSet<usize>)>) -> io::Result<Vec<(String, Vec<Vec<usize>>)>> {
+    if plan["formats"] != json!(FORMATS.map(|f| f.0)) {
+        return Err(bad("plan.json was made by another version"));
+    }
+    let mut sizes = Vec::new();
+    for (name, all) in plan["sizes"].as_object().ok_or_else(|| bad("plan: sizes"))? {
+        let mut digits = all.as_str().unwrap_or_default().bytes().map(|b| usize::from(b - b'0'));
+        let per_layer: Vec<Vec<usize>> = layers.values().map(|(n, _)| digits.by_ref().take(*n).collect()).collect();
+        if digits.next().is_some() || per_layer.iter().zip(layers.values()).any(|(p, (n, _))| p.len() != *n) {
+            return Err(bad("plan.json does not fit the model"));
+        }
+        sizes.push((name.clone(), per_layer));
+    }
+    Ok(sizes)
+}
+
+/// The list of tensors as a GGUF header has it.
+fn tensor_list(tensors: &[GgufTensor]) -> Vec<u8> {
+    let mut h = Vec::new();
+    for t in tensors {
+        h.extend((t.name.len() as u64).to_le_bytes());
+        h.extend(t.name.as_bytes());
+        h.extend((t.shape.len() as u32).to_le_bytes());
+        t.shape.iter().for_each(|d| h.extend(d.to_le_bytes()));
+        h.extend(t.storage_type.to_le_bytes());
+        h.extend(t.relative_offset.to_le_bytes());
+    }
+    h
+}
+
+/// Where the list of tensors starts in a header.
+fn list_start(head: &[u8], list: &[u8]) -> io::Result<usize> {
+    let at = (0..32).filter_map(|pad| head.len().checked_sub(list.len() + pad)).find(|&at| head[at..].starts_with(list));
+    at.ok_or_else(|| bad("the frame's header is laid out in another way"))
+}
+
+fn copy(from: &File, start: u64, to: &File, there: u64, bytes: u64) -> io::Result<()> {
+    let mut buf = vec![0; 1 << 24];
+    for at in (0..bytes).step_by(buf.len()) {
+        let piece = &mut buf[..(bytes - at).min(1 << 24) as usize];
+        read_exact_at(from, piece, start + at)?;
+        write_all_at(to, piece, there + at)?;
+    }
+    Ok(())
+}
+
+/// What a tensor of a packed model is made of: runs of bytes in other files, one after another.
+type Pieces = Vec<(usize, u64, u64)>;
+
+fn pack(dir: &Path, frame: &Path, size: &str, to: &Path) -> io::Result<()> {
+    let layers = Source::open(&read_json(&dir.join("work/source.json"))?)?.layers();
+    let sizes = planned(&read_json(&dir.join("plan.json"))?, &layers)?;
+    let picks = &sizes.iter().find(|(n, _)| n == size).ok_or_else(|| bad("no such size in plan.json"))?.1;
+    let (base, old) = (inspect_gguf(frame)?.data_offset, inspect_gguf_tensors(frame)?);
+    let mut files = vec![File::open(frame)?];
+    let mut head = vec![0; base as usize];
+    read_exact_at(&files[0], &mut head, 0)?;
+    head.truncate(list_start(&head, &tensor_list(&old))?);
+    // A frame of the first layers makes a short model, good enough for a test.
+    let framed = |layer: &usize| old.iter().any(|t| t.name.starts_with(&format!("blk.{layer}.")));
+    let mut new: Vec<(GgufTensor, Pieces)> = Vec::new();
+    for t in &old {
+        if pool_of(&t.name).is_none_or(|(l, _)| !layers.contains_key(&l)) {
+            new.push((t.clone(), vec![(0, base + t.relative_offset, stored(t)?)]));
+        }
+    }
+    // The lists of experts. Pieces of them have no file.
+    let mut numbers = Vec::new();
+    for (&layer, picks) in layers.keys().zip(picks).filter(|(layer, _)| framed(layer)) {
+        // DIR/pieces may point to another drive, for when one drive cannot hold everything.
+        let name = format!("layer-{layer:02}.gguf");
+        let path = [dir.join(&name), dir.join("pieces").join(&name)].into_iter().find(|p| p.exists()).unwrap_or_else(|| dir.join(&name));
+        let (start, inside) = (inspect_gguf(&path)?.data_offset, inspect_gguf_tensors(&path)?);
+        let file = files.len();
+        files.push(File::open(&path)?);
+        let find = |name: String| inside.iter().find(|t| t.name == name).ok_or_else(|| bad(format!("{}: no {name}", path.display())));
+        for (f, format) in FORMATS.iter().enumerate() {
+            if !picks.contains(&f) {
+                continue;
+            }
+            let ids = find(format!("blk.{layer}.experts.{}", format.0))?;
+            let mut raw = vec![0; 4 * ids.elements as usize];
+            read_exact_at(&files[file], &mut raw, start + ids.relative_offset)?;
+            let ids_there: Vec<u32> = raw.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+            let mine: Vec<usize> = (0..ids_there.len()).filter(|&i| picks.get(ids_there[i] as usize) == Some(&f)).collect();
+            if mine.len() != picks.iter().filter(|&&p| p == f).count() {
+                return Err(bad(format!("layer {layer}: experts in {} are missing", format.0)));
+            }
+            let count = mine.len() as u64;
+            for part in PARTS {
+                let t = find(format!("blk.{layer}.ffn_{part}_exps.{}", format.0))?;
+                let one = stored(t)? / t.shape[2];
+                let pieces = mine.iter().map(|&i| (file, start + t.relative_offset + i as u64 * one, one)).collect();
+                let shape = vec![t.shape[0], t.shape[1], count];
+                new.push((GgufTensor { elements: shape.iter().product(), shape, ..t.clone() }, pieces));
+            }
+            let at = numbers.len() as u64;
+            mine.iter().for_each(|&i| numbers.extend(ids_there[i].to_le_bytes()));
+            new.push((GgufTensor { elements: count, shape: vec![count], ..ids.clone() }, vec![(usize::MAX, at, 4 * count)]));
+        }
+    }
+    let mut at = 0;
+    for (t, _) in &mut new {
+        t.relative_offset = at;
+        at += stored(t)?.next_multiple_of(32);
+    }
+    let tensors: Vec<GgufTensor> = new.iter().map(|(t, _)| t.clone()).collect();
+    head[8..16].copy_from_slice(&(tensors.len() as u64).to_le_bytes());
+    head.extend(tensor_list(&tensors));
+    head.resize(head.len().next_multiple_of(32), 0);
+    let (start, total) = (head.len() as u64, head.len() as u64 + at);
+    if free_disk(to.parent().unwrap_or(dir)).is_none_or(|free| free < total + RESERVE) {
+        return Err(bad("not enough free space for the model"));
+    }
+    if to.exists() {
+        return Err(bad(format!("{} is already there", to.display())));
+    }
+    // Whoever sees the name sees the whole model.
+    let unfinished = to.with_extension("part");
+    let out = File::create(&unfinished)?;
+    out.set_len(total)?;
+    write_all_at(&out, &head, 0)?;
+    for (t, pieces) in &new {
+        let mut there = start + t.relative_offset;
+        for &(file, from, bytes) in pieces {
+            match files.get(file) {
+                Some(file) => copy(file, from, &out, there, bytes)?,
+                None => write_all_at(&out, &numbers[from as usize..(from + bytes) as usize], there)?,
+            }
+            there += bytes;
+        }
+    }
+    out.sync_all()?;
+    drop(out);
+    fs::rename(&unfinished, to)?;
+    println!("{}: {:.2} GB in {} tensors", to.display(), total as f64 / 1e9, tensors.len());
+    Ok(())
+}
+
+fn trial(dir: &Path, frame: &Path, size: &str, to: &Path, threads: usize) -> io::Result<()> {
+    let layers = Source::open(&read_json(&dir.join("work/source.json"))?)?.layers();
+    let sizes = planned(&read_json(&dir.join("plan.json"))?, &layers)?;
+    let picks = &sizes.iter().find(|(n, _)| n == size).ok_or_else(|| bad("no such size in plan.json"))?.1;
+    let (base, old) = (inspect_gguf(frame)?.data_offset, inspect_gguf_tensors(frame)?);
+    let new: Vec<GgufTensor> = {
+        let (mut at, mut new) = (0, old.clone());
+        for t in &mut new {
+            if pool_of(&t.name).is_some_and(|(l, _)| layers.contains_key(&l)) {
+                t.storage_type = 8;
+            }
+            t.relative_offset = at;
+            at += stored(t)?.next_multiple_of(32);
+        }
+        new
+    };
+    // Only types and places change, so the list of tensors keeps its length in the header.
+    let (from, was) = (File::open(frame)?, tensor_list(&old));
+    let mut head = vec![0; base as usize];
+    read_exact_at(&from, &mut head, 0)?;
+    let at = list_start(&head, &was)?;
+    head[at..at + was.len()].copy_from_slice(&tensor_list(&new));
+    let last = new.last().ok_or_else(|| bad("empty frame"))?;
+    let total = base + last.relative_offset + stored(last)?.next_multiple_of(32);
+    if free_disk(to.parent().unwrap_or(dir)).is_none_or(|free| free < total + RESERVE) {
+        return Err(bad("not enough free space for the trial file"));
+    }
+    let out = OpenOptions::new().write(true).create_new(true).open(to)?;
+    out.set_len(total)?;
+    write_all_at(&out, &head, 0)?;
+    for (old, new) in old.iter().zip(&new) {
+        let Some((layer, part)) = pool_of(&new.name).filter(|(l, _)| layers.contains_key(l)) else {
+            copy(&from, base + old.relative_offset, &out, base + new.relative_offset, stored(old)?)?;
+            continue;
+        };
+        let path = dir.join(format!("layer-{layer:02}.gguf"));
+        let (file, start, inside) = (File::open(&path)?, inspect_gguf(&path)?.data_offset, inspect_gguf_tensors(&path)?);
+        let find = |name: String| inside.iter().find(|t| t.name == name).ok_or_else(|| bad(format!("{}: no {name}", path.display())));
+        let mut places = BTreeMap::new();
+        for (f, format) in FORMATS.iter().enumerate() {
+            let Ok(ids) = find(format!("blk.{layer}.experts.{}", format.0)) else { continue };
+            let mut raw = vec![0; 4 * ids.elements as usize];
+            read_exact_at(&file, &mut raw, start + ids.relative_offset)?;
+            let t = find(format!("blk.{layer}.ffn_{part}_exps.{}", format.0))?;
+            let one = stored(t)? / t.shape[2];
+            for (i, id) in raw.as_chunks::<4>().0.iter().enumerate() {
+                places.insert((u32::from_le_bytes(*id) as usize, f), (start + t.relative_offset + i as u64 * one, one as usize));
+            }
+        }
+        let pick = &picks[layers.keys().position(|&l| l == layer).unwrap_or(0)];
+        let (next, failed) = (AtomicUsize::new(0), Mutex::new(None));
+        let values = (new.shape[0] * new.shape[1]) as usize;
+        let work = |e: usize| -> io::Result<()> {
+            let &(at, n) = places.get(&(e, pick[e])).ok_or_else(|| bad(format!("layer {layer}: expert {e} is missing")))?;
+            let (mut data, mut x, mut q) = (vec![0; n], vec![0.0; values], vec![0; values / 32 * 34]);
+            read_exact_at(&file, &mut data, at)?;
+            let (format, cols) = (FORMATS[pick[e]].1, new.shape[0] as usize);
+            for (d, x) in data.chunks_exact(cols / 256 * format.block_bytes()).zip(x.chunks_exact_mut(cols)) {
+                format.decode(d, x);
+            }
+            q8_0(&x, &mut q);
+            write_all_at(&out, &q, base + new.relative_offset + (e * q.len()) as u64)
+        };
+        thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    while let Some(e) = Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&e| e < pick.len()) {
+                        if let Err(x) = work(e) {
+                            failed.lock().unwrap().get_or_insert(x);
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = failed.into_inner().unwrap() {
+            return Err(e);
+        }
+    }
+    out.sync_all()?;
+    println!("{}: {:.1} GB, experts of the {size} GB plan", to.display(), total as f64 / 1e9);
+    Ok(())
 }
 
 /// SHA-256 of a file, as hex.
@@ -355,7 +635,34 @@ fn e4m3(b: u8) -> f32 {
     if b > 127 { -size } else { size }
 }
 
-/// One expert matrix as numbers: FP8 with a scale for every tile, or plain BF16.
+fn iq4_xs(data: &[u8]) -> Vec<f32> {
+    const LEVELS: [f32; 16] =
+        [-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0];
+    let mut x = Vec::with_capacity(data.len() / 136 * 256);
+    for b in data.as_chunks::<136>().0 {
+        let (d, high) = (f16_to_f32(u16::from_le_bytes([b[0], b[1]])), u16::from_le_bytes([b[2], b[3]]));
+        for (i, codes) in b[8..].as_chunks::<16>().0.iter().enumerate() {
+            let low = b[4 + i / 2] >> (4 * (i % 2)) & 15;
+            let scale = d * f32::from(i16::from(low) + ((high >> (2 * i) & 3) << 4) as i16 - 32);
+            // The low halves of the 16 bytes come first, then the high halves.
+            let codes = codes.iter().map(|c| c & 15).chain(codes.iter().map(|c| c >> 4));
+            x.extend(codes.map(|c| scale * LEVELS[usize::from(c)]));
+        }
+    }
+    x
+}
+
+/// Q8_0: 32 numbers with one scale.
+fn q8_0(x: &[f32], out: &mut [u8]) {
+    for (x, out) in x.as_chunks::<32>().0.iter().zip(out.as_chunks_mut::<34>().0) {
+        let scale = f16_to_f32(f32_to_f16(x.iter().fold(0.0f32, |m, x| m.max(x.abs())) / 127.0));
+        out[..2].copy_from_slice(&f32_to_f16(scale).to_le_bytes());
+        let over = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        out[2..].iter_mut().zip(x).for_each(|(o, x)| *o = (x * over).round().clamp(-127.0, 127.0) as i8 as u8);
+    }
+}
+
+/// One expert matrix as numbers: FP8 with a scale for every tile, BF16, IQ4_XS or Q4_K.
 fn weights(source: &Source, files: &BTreeMap<usize, File>, at: (usize, usize, &str), fp8: &[f32; 256]) -> io::Result<Vec<f32>> {
     let raw = |t: &Tensor| -> io::Result<Vec<u8>> {
         let mut raw = vec![0; t.bytes];
@@ -373,6 +680,12 @@ fn weights(source: &Source, files: &BTreeMap<usize, File>, at: (usize, usize, &s
             let (high, wide) = (rows / s.shape[0], cols / s.shape[1]);
             let tile = |i: usize| scale[i / cols / high * s.shape[1] + i % cols / wide];
             data.iter().enumerate().map(|(i, &b)| fp8[usize::from(b)] * tile(i)).collect()
+        }
+        "IQ4_XS" => iq4_xs(&data),
+        "Q4_K" => {
+            let mut x = vec![0.0; t.shape[0] * t.shape[1]];
+            dequantize_row(KQuant::Q4K, &data, &mut x);
+            x
         }
         other => return Err(bad(format!("experts in {other} are not supported"))),
     };
@@ -574,26 +887,23 @@ impl Job<'_> {
 fn run(dir: &Path, threads: usize, most: usize) -> io::Result<()> {
     let lock = File::create(dir.join("work/running.lock"))?;
     lock.try_lock().map_err(|_| bad("already running for this folder"))?;
-    let source = Source::open(&read_json(&dir.join("work/source.json"))?)?;
+    let v = read_json(&dir.join("work/source.json"))?;
+    let source = Source::open(&v)?;
     let plan = read_json(&dir.join("plan.json"))?;
-    if plan["formats"] != json!(FORMATS.map(|f| f.0)) {
-        return Err(bad("plan.json was made by another version"));
-    }
     let layers = source.layers();
-    let mut sizes = Vec::new();
-    for (name, all) in plan["sizes"].as_object().ok_or_else(|| bad("plan: sizes"))? {
-        let mut digits = all.as_str().unwrap_or_default().bytes().map(|b| usize::from(b - b'0'));
-        let per_layer: Vec<Vec<usize>> = layers.values().map(|(n, _)| digits.by_ref().take(*n).collect()).collect();
-        if digits.next().is_some() || per_layer.iter().zip(layers.values()).any(|(p, (n, _))| p.len() != *n) {
-            return Err(bad("plan.json does not fit the model"));
-        }
-        sizes.push((name.clone(), per_layer));
-    }
+    let sizes = planned(&plan, &layers)?;
     let job = Job { dir, source: &source, sizes, matrices: matrices(dir)?, threads };
     let tmp = dir.join("work");
     let layer_done = |l: usize| dir.join(format!("layer-{l:02}.json")).exists();
     let rest = |s: usize| dir.join(format!("rest-{:05}.safetensors", s + 1));
     let finished = |s: usize| rest(s).exists() && layers.iter().all(|(&l, (_, at))| !at.contains(&s) || layer_done(l));
+    if v["local"] == true {
+        for (index, (&layer, (_, at))) in layers.iter().enumerate().filter(|(_, (&l, _))| !layer_done(l)).take(most) {
+            let r = job.squeeze(layer, index, at)?;
+            println!("layer {layer}: {:.2} GB in {} s, loss {} {}", r["bytes"].as_f64().unwrap_or(0.0) / 1e9, r["seconds"], r["loss"], r["formats"]);
+        }
+        return Ok(());
+    }
     // Everything a started layer needs comes first, so a short run ends with whole layers.
     let todo: Vec<usize> = (0..source.shards.len()).filter(|&s| !finished(s)).take(most).collect();
     println!("{} of {} files to go", todo.len(), source.shards.len());
@@ -678,8 +988,14 @@ fn main() -> ExitCode {
             Err(e) => Err(bad(e.to_string())),
         },
         ["run", dir, ..] => run(Path::new(dir), option("--threads", 8), option("--shards", usize::MAX)),
+        ["local", model, frame, dir, sizes @ ..] if !sizes.is_empty() => match sizes.iter().map(|s| s.parse()).collect::<Result<Vec<f64>, _>>() {
+            Ok(sizes) => plan_local(model, frame, Path::new(dir), &sizes),
+            Err(e) => Err(bad(e.to_string())),
+        },
+        ["trial", dir, frame, size, out, ..] => trial(Path::new(dir), Path::new(frame), size, Path::new(out), option("--threads", 8)),
+        ["pack", dir, frame, size, out] => pack(Path::new(dir), Path::new(frame), size, Path::new(out)),
         ["check", dir] => check(Path::new(dir)),
-        _ => Err(bad("usage: ojon_stream plan ORG/MODEL DIR GB... | run DIR [--threads N] [--shards N] | check DIR")),
+        _ => Err(bad("usage: ojon_stream plan ORG/MODEL DIR GB... | run DIR [--threads N] [--shards N] | check DIR | local MODEL FRAME DIR GB... | trial DIR FRAME GB OUT | pack DIR FRAME GB OUT")),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -687,5 +1003,32 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iq4_xs_lies_as_ggml_lays_it() {
+        let mut b = [0u8; 136];
+        b[..2].copy_from_slice(&f32_to_f16(1.0).to_le_bytes());
+        // Scales 33 for the first 32 numbers and 34 for the next, less 32.
+        b[2..4].copy_from_slice(&0b1010u16.to_le_bytes());
+        b[4] = 0x21;
+        b[8] = 0xF0;
+        b[24] = 0x8F;
+        let x = iq4_xs(&b);
+        assert_eq!((x.len(), x[0], x[1], x[16], x[32], x[48]), (256, -127.0, -127.0, 113.0, 226.0, 2.0));
+    }
+
+    #[test]
+    fn q8_0_gives_the_numbers_back() {
+        let x: [f32; 32] = std::array::from_fn(|i| (i as f32 - 11.0) * 0.01);
+        let mut b = [0u8; 34];
+        q8_0(&x, &mut b);
+        let scale = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        assert!(x.iter().zip(&b[2..]).all(|(x, &q)| (x - scale * f32::from(q as i8)).abs() <= 0.51 * scale));
     }
 }
