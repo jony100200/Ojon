@@ -187,9 +187,9 @@ Important:
   - Existing outputs are never overwritten; no backend is installed automatically.
   - 'smoke' optionally runs real llama-cli inference; exit status is NOT a quality assessment.
   - The native Kathamo interface is in the optional ojon-gui binary.
-  - Ojon accepts compatible external models or adapters for merging and optimisation; it does not train models.
+  - Ojon makes compatible models smaller and removes censorship; it does not merge or train models.
   - Recommendation reads independently measured task metrics. It does not fabricate quality.
-  - Agent probe/plan commands are read-only. Quantization sweeps and training need explicit --confirm.
+  - Agent probe/plan commands are read-only. Quantization sweeps need explicit --confirm.
   - Sweep conversion DOES NOT evaluate quality; it writes real results for later baseline comparison.
   - GSQ and RCO require user-installed trusted public Python checkouts; no local GPU compatibility is claimed.
   - Diffusion SVDQ INT4 uses a separate public diffuse-compressor CUDA checkout.
