@@ -55,15 +55,15 @@ impl ThreeDQuant {
 }
 
 #[derive(Debug, Clone)]
-struct SrcTensor {
-    name: String,
-    dtype: String,
-    shape: Vec<u64>,
-    begin: u64,
-    end: u64,
+pub(crate) struct SrcTensor {
+    pub(crate) name: String,
+    pub(crate) dtype: String,
+    pub(crate) shape: Vec<u64>,
+    pub(crate) begin: u64,
+    pub(crate) end: u64,
     /// ComfyUI int8 source: per-row f32 scale offsets and the ConvRot group size (0 = none).
-    scale: Option<(u64, u64)>,
-    rotate: usize,
+    pub(crate) scale: Option<(u64, u64)>,
+    pub(crate) rotate: usize,
 }
 
 impl SrcTensor {
@@ -157,7 +157,7 @@ fn out_bytes(t: &SrcTensor, fate: Fate) -> io::Result<u64> {
     })
 }
 
-fn read_header(path: &Path, prefix: &str) -> io::Result<Vec<SrcTensor>> {
+pub(crate) fn read_header(path: &Path, prefix: &str) -> io::Result<Vec<SrcTensor>> {
     let mut file = File::open(path)?;
     let mut len = [0u8; 8];
     file.read_exact(&mut len)?;
@@ -359,7 +359,7 @@ fn write_header(w: &mut impl Write, plan: &ThreeDPlan, tensors: &[SrcTensor], fa
     pad(w, h.len() as u64).map(|_| ())
 }
 
-fn to_f32(raw: &[u8], dtype: &str) -> Vec<f32> {
+pub(crate) fn to_f32(raw: &[u8], dtype: &str) -> Vec<f32> {
     match dtype {
         "F32" => raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
         "F16" => raw.as_chunks::<2>().0.iter().map(|c| crate::quant::kquant::f16_to_f32(u16::from_le_bytes(*c))).collect(),
@@ -391,7 +391,7 @@ fn unrotate(values: &mut [f32], group: usize) {
 }
 
 /// Source values as f32; int8 sources are dequantized by their row scale and un-rotated.
-fn source_f32(raw: &[u8], t: &SrcTensor, scales: &[u8]) -> Vec<f32> {
+pub(crate) fn source_f32(raw: &[u8], t: &SrcTensor, scales: &[u8]) -> Vec<f32> {
     if t.dtype != "I8" {
         return to_f32(raw, &t.dtype);
     }

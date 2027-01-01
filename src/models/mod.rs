@@ -11,6 +11,7 @@ pub mod mtp;
 pub mod model_build;
 pub mod whisper;
 pub mod three_d;
+pub mod three_d_probe;
 pub mod weight_patch;
 pub mod orbitquant;
 pub mod comfy_checkpoint;

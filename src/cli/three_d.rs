@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 const HELP: &str = "3d-plan|3d-quant <source.safetensors | dir> <output dir> --quant Q4_K_M|Q5_K|Q6_K [--threads N] [--keep-blocks 0,29] [--keep-kinds mlp.mlp.2,to_kv] [--only-blocks 7] [--tag -name] [--prefix model.img2shape_512] [--name stem] [--confirm]";
 
 pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<bool> {
+    if cmd == "3d-probe" {
+        return probe_cmd(args).map(|()| true);
+    }
     if cmd != "3d-plan" && cmd != "3d-quant" {
         return Ok(false);
     }
@@ -74,4 +77,44 @@ fn default_threads() -> usize {
 
 fn list(text: &str) -> io::Result<Vec<usize>> {
     text.split(',').map(|n| n.trim().parse().map_err(|_| invalid("block list must be comma-separated numbers"))).collect()
+}
+
+const PROBE_HELP: &str = "3d-probe <source.safetensors | dir> [--threads N] [--prefix p] [--limit N] [--out report.json]";
+
+/// Weight-space error map (Q4_K/Q5_K/Q6_K) of every safetensors file given; writes only the report.
+fn probe_cmd(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let source = PathBuf::from(next_argument(&mut args, "source safetensors or model folder")?);
+    let (mut threads, mut prefix, mut limit, mut out) = (default_threads(), String::new(), 0usize, None);
+    while let Some(opt) = args.next() {
+        match opt.to_str() {
+            Some("--threads") => threads = text(&mut args, "thread count")?.parse().map_err(|_| invalid("--threads must be a number"))?,
+            Some("--prefix") => prefix = text(&mut args, "tensor name prefix")?,
+            Some("--limit") => limit = text(&mut args, "tensor count")?.parse().map_err(|_| invalid("--limit must be a number"))?,
+            Some("--out") => out = Some(PathBuf::from(text(&mut args, "report path")?)),
+            _ => return Err(invalid(format!("unknown option {}; usage: {PROBE_HELP}", opt.to_string_lossy()))),
+        }
+    }
+    let files = if source.is_file() {
+        vec![source]
+    } else {
+        let dir = if source.join("ckpts").is_dir() { source.join("ckpts") } else { source };
+        let mut f: Vec<PathBuf> = std::fs::read_dir(&dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
+            .collect();
+        f.sort();
+        f
+    };
+    let mut reports = Vec::new();
+    for file in &files {
+        eprintln!("probing {}", file.display());
+        reports.push(ojon_backend::models::three_d_probe::probe(file, &prefix, threads, limit, |m| eprintln!("  {m}"))?);
+    }
+    let all = serde_json::json!({"schema": "ojon.3d_probe_set.v1", "files": reports});
+    let text = serde_json::to_string_pretty(&all)?;
+    match out {
+        Some(p) => std::fs::write(p, text)?,
+        None => println!("{text}"),
+    }
+    Ok(())
 }
