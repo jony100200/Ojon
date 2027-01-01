@@ -35,6 +35,15 @@ All notable changes to Ojon. Dates are release dates; sizes and scores in exampl
 - **Clamped-E8 lattice and WHT-32 codecs** (`ojon_backend::quant::lattice_codec`): orthonormal 32-wide
   Walsh-Hadamard transform, lossless 32-bit rANS coding, and clamped 8D `E8` coset-parity quantization
   (`{-3..=+3}` coordinates for direct 3-bit bit-planar GPU execution), verified by round-trip unit tests.
+- **Squeeze a model too large to keep** (`ojon_stream`): plans from a hub model or a local GGUF, works one source
+  file at a time (download, use, delete), writes an unpacked trial file to test early, and packs the finished model.
+  Ships the shared-picture codebook encoder: 8 weights are rounded together against the layer's input statistics
+  onto the standard IQ1_S / IQ2_XXS / IQ2_S grids, so files stay standard GGUF with exact decode.
+- **Mixed quant is honest about results**: a build that was not quality-tested is not marked accepted, a missing
+  output file is an error, and a warning appears when free disk space cannot be read.
+- **Packed codec proven**: a plain, slow reference for half floats and bit packing; tests check every one of the
+  65,536 halves, rounding boundaries, millions of random floats (and, on request, all 2^32 floats) and every code
+  width from 1 to 8 against the fast code.
 ### Experimental
 - Output-aware alignment before rounding (`ojon_ldlq --cross`). Not recommended yet: the layer-by-layer version is still to come.
 ### Since 0.3.0 (already on main)
