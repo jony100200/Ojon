@@ -132,9 +132,9 @@ impl Pool {
 
 /// H = U·D·Uᵀ with U unit upper triangular.
 pub struct Factor {
-    n: usize,
-    u: Vec<f32>,
-    d: Vec<f32>,
+    pub(crate) n: usize,
+    pub(crate) u: Vec<f32>,
+    pub(crate) d: Vec<f32>,
 }
 
 impl Factor {

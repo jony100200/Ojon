@@ -147,27 +147,42 @@ pub fn encode_row(book: Book, x: &[f32], heat: &[f32], out: &mut [u8]) {
     }
 }
 
-fn encode_block(book: Book, x: &[f32], heat: &[f32], out: &mut [u8]) {
-    let (rows, levels, group) = (book.rows(), book.levels(), book.group());
-    out.fill(0);
-    // Sizes and signs apart for the two-bit books; the one-bit book keeps the sign in its codes.
-    let mut size: [f32; BLOCK] = x.try_into().expect("block");
-    let mut minus = [0u8; BLOCK / ROW];
-    if book != Book::Iq1S {
-        for ((x, h), minus) in size.as_chunks_mut::<ROW>().0.iter_mut().zip(heat.as_chunks::<ROW>().0).zip(&mut minus) {
-            for (i, x) in x.iter_mut().enumerate() {
-                *minus |= u8::from(*x < 0.0) << i;
-                *x = x.abs();
-            }
-            // Only an even number of minus signs can be stored: the cheapest weight gives way.
-            if book == Book::Iq2Xxs && minus.count_ones() % 2 == 1 {
-                let cost = |i: &usize| h[*i] * x[*i] * x[*i];
-                let i = (0..ROW).min_by(|a, b| cost(a).total_cmp(&cost(b))).expect("eight weights");
-                *minus ^= 1 << i;
-                x[i] = -x[i];
-            }
-        }
+/// Sizes and signs of eight weights, apart, for the two-bit books (the one-bit book keeps the sign in its codes).
+/// Only an even number of minus signs can be stored in IQ2_XXS: the cheapest weight gives way.
+fn split_signs(book: Book, x: &mut [f32; ROW], heat: &[f32]) -> u8 {
+    if book == Book::Iq1S {
+        return 0;
     }
+    let mut minus = 0u8;
+    for (i, x) in x.iter_mut().enumerate() {
+        minus |= u8::from(*x < 0.0) << i;
+        *x = x.abs();
+    }
+    if book == Book::Iq2Xxs && minus.count_ones() % 2 == 1 {
+        let cost = |i: &usize| heat[*i] * x[*i] * x[*i];
+        let i = (0..ROW).min_by(|a, b| cost(a).total_cmp(&cost(b))).expect("eight weights");
+        minus ^= 1 << i;
+        x[i] = -x[i];
+    }
+    minus
+}
+
+/// How a block is stored: one unit, and an odd step and a choice of levels per group. `None` for a block of zeros.
+struct Plan {
+    unit: f32,
+    groups: Vec<(i32, usize)>,
+}
+
+impl Plan {
+    fn scale(&self, book: Book, r: usize) -> (f32, usize) {
+        let (step, choice) = self.groups[r * ROW / book.group()];
+        (self.unit * (2 * step + 1) as f32, choice)
+    }
+}
+
+/// Chooses the unit, steps and choices for `size` (signs already taken apart); also the rows for that plan.
+fn plan_block(book: Book, size: &[f32; BLOCK], heat: &[f32]) -> Option<(Plan, Vec<u16>)> {
+    let (rows, levels, group) = (book.rows(), book.levels(), book.group());
     let groups: Vec<Group> = size
         .chunks_exact(group)
         .zip(heat.chunks_exact(group))
@@ -196,7 +211,7 @@ fn encode_block(book: Book, x: &[f32], heat: &[f32], out: &mut [u8]) {
     let top = book.top_step();
     let peak = groups.iter().fold(0.0f32, |m, g| m.max(g.scale));
     if peak == 0.0 {
-        return;
+        return None;
     }
     // The block keeps one unit and an odd step per group; rows are chosen again for the steps as stored.
     let mut unit = peak / (2 * top + 1) as f32;
@@ -221,9 +236,36 @@ fn encode_block(book: Book, x: &[f32], heat: &[f32], out: &mut [u8]) {
             unit = a / b;
         }
     }
-    out[..2].copy_from_slice(&f32_to_f16(unit).to_le_bytes());
+    // The unit is stored as f16; every later choice uses the value an engine will read.
+    let unit = f16_to_f32(f32_to_f16(unit));
+    let plan = Plan { unit, groups: stored.iter().map(|s| (s.0, s.1)).collect() };
+    let picked = (0..BLOCK / ROW)
+        .map(|r| {
+            let (scale, choice) = plan.scale(book, r);
+            pick(rows, &levels[choice], &size[r * ROW..][..ROW], &heat[r * ROW..][..ROW], scale).row
+        })
+        .collect();
+    Some((plan, picked))
+}
+
+fn encode_block(book: Book, x: &[f32], heat: &[f32], out: &mut [u8]) {
+    out.fill(0);
+    let mut size: [f32; BLOCK] = x.try_into().expect("block");
+    let mut minus = [0u8; BLOCK / ROW];
+    for ((x, h), minus) in size.as_chunks_mut::<ROW>().0.iter_mut().zip(heat.as_chunks::<ROW>().0).zip(&mut minus) {
+        *minus = split_signs(book, x, h);
+    }
+    if let Some((plan, rows)) = plan_block(book, &size, heat) {
+        write_block(book, &plan, &rows, &minus, out);
+    }
+}
+
+/// Writes a planned block with its rows and minus signs.
+fn write_block(book: Book, plan: &Plan, rows: &[u16], minus: &[u8; BLOCK / ROW], out: &mut [u8]) {
+    let stored = &plan.groups;
+    out[..2].copy_from_slice(&f32_to_f16(plan.unit).to_le_bytes());
     let out = &mut out[2..];
-    let row = |r: usize| stored[r * ROW / group].2[r % (group / ROW)].row;
+    let row = |r: usize| rows[r];
     match book {
         Book::Iq2Xxs => {
             for (g, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
@@ -255,6 +297,96 @@ fn encode_block(book: Book, x: &[f32], heat: &[f32], out: &mut [u8]) {
                 out[32 + 2 * g..][..2].copy_from_slice(&high.to_le_bytes());
             }
         }
+    }
+}
+
+/// Rounds `w` (rows × n, n a multiple of 256) knowing how the layer's inputs move together: `f` holds
+/// H = U·D·Uᵀ of the inputs, and the error of every eight weights is carried into the weights after them, so the
+/// output error `e·H·eᵀ` is what gets lowered, not each weight's own error. Same file format as [`encode_row`];
+/// returns the weights an engine reads back. With a diagonal H it gives the same bytes as [`encode_row`].
+pub fn encode_carried(book: Book, w: &[f32], f: &super::pooled::Factor, out: &mut [u8]) -> Vec<f32> {
+    let (n, bytes) = (f.n, book.block_bytes());
+    assert!(n.is_multiple_of(BLOCK) && w.len().is_multiple_of(n) && out.len() == w.len() / BLOCK * bytes);
+    let (codes, levels) = (book.rows(), book.levels());
+    let mut back = vec![0.0f32; w.len()];
+    let mut e = vec![0.0f32; n];
+    for ((w, back), out) in w.chunks_exact(n).zip(back.chunks_exact_mut(n)).zip(out.chunks_exact_mut(n / BLOCK * bytes)) {
+        for (b, out) in out.chunks_exact_mut(bytes).enumerate() {
+            out.fill(0);
+            let c0 = b * BLOCK;
+            let heat = &f.d[c0..c0 + BLOCK];
+            // The target: these weights plus the pull of every error already made in earlier blocks.
+            let mut t = [0.0f32; BLOCK];
+            t.copy_from_slice(&w[c0..c0 + BLOCK]);
+            for (k, &ek) in e[..c0].iter().enumerate() {
+                axpy(ek, &f.u[k * n + c0..][..BLOCK], &mut t);
+            }
+            let mut size = t;
+            let mut minus = [0u8; BLOCK / ROW];
+            for ((x, h), m) in size.as_chunks_mut::<ROW>().0.iter_mut().zip(heat.as_chunks::<ROW>().0).zip(&mut minus) {
+                *m = split_signs(book, x, h);
+            }
+            let Some((plan, _)) = plan_block(book, &size, heat) else {
+                for j in c0..c0 + BLOCK {
+                    (back[j], e[j]) = (0.0, w[j]);
+                }
+                continue;
+            };
+            let mut rows = [0u16; BLOCK / ROW];
+            for r in 0..BLOCK / ROW {
+                let j = c0 + r * ROW;
+                // V: how the eight pull on each other. r_: what the eight stored values should make, with that pull.
+                let v = |a: usize, c: usize| f.u[(j + a) * n + j + c];
+                let mut goal = [0.0f32; ROW];
+                for i in 0..ROW {
+                    goal[i] = t[r * ROW + i] - w[j + i] + (0..=i).map(|k| w[j + k] * v(k, i)).sum::<f32>();
+                }
+                // The eight values that would meet the goal exactly (V is unit upper: solved in one pass).
+                let mut aim = [0.0f32; ROW];
+                for i in 0..ROW {
+                    aim[i] = goal[i] - (0..i).map(|k| aim[k] * v(k, i)).sum::<f32>();
+                }
+                let h = &heat[r * ROW..][..ROW];
+                minus[r] = split_signs(book, &mut aim, h);
+                let (scale, choice) = plan.scale(book, r);
+                let lv = &levels[choice];
+                let (low, high) = ((lv[0] + lv[1]) / 2.0 * scale, (lv[1] + lv[2]) / 2.0 * scale);
+                let key = aim.iter().rev().fold(0, |k, &x| 3 * k + usize::from(x > low) + usize::from(x > high));
+                let value = |row: u16, i: usize| {
+                    let q = scale * lv[usize::from(codes.codes[usize::from(row)][i])];
+                    if minus[r] >> i & 1 == 1 { -q } else { q }
+                };
+                let (mut best, mut least) = (0u16, f32::INFINITY);
+                for &row in &codes.near[key] {
+                    let mut loss = 0.0f32;
+                    for i in 0..ROW {
+                        let made: f32 = (0..=i).map(|k| value(row, k) * v(k, i)).sum();
+                        loss += h[i] * (goal[i] - made).powi(2);
+                    }
+                    if loss < least {
+                        (best, least) = (row, loss);
+                    }
+                }
+                rows[r] = best;
+                for i in 0..ROW {
+                    back[j + i] = value(best, i);
+                    e[j + i] = w[j + i] - back[j + i];
+                }
+                // Carry the new errors into the rest of the block.
+                for i in 0..ROW {
+                    let rest = (r + 1) * ROW;
+                    axpy(e[j + i], &f.u[(j + i) * n + c0 + rest..][..BLOCK - rest], &mut t[rest..]);
+                }
+            }
+            write_block(book, &plan, &rows, &minus, out);
+        }
+    }
+    back
+}
+
+fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
+    for (y, x) in y.iter_mut().zip(x) {
+        *y += a * x;
     }
 }
 
@@ -319,5 +451,91 @@ mod tests {
         let mut out = [1; 82];
         encode_row(Book::Iq2S, &[0.0; BLOCK], &[1.0; BLOCK], &mut out);
         assert_eq!(out, [0; 82]);
+    }
+
+    /// H from inputs that move together: x_t = a·x_(t-1) + noise along the 256·k columns.
+    fn moving_together(n: usize, a: f32) -> Vec<f32> {
+        (0..n * n).map(|i| a.powi((i / n).abs_diff(i % n) as i32)).collect()
+    }
+
+    fn weights(len: usize) -> Vec<f32> {
+        let mut seed = 11u32;
+        (0..len)
+            .map(|_| {
+                (0..6)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        seed as f32 / u32::MAX as f32 - 0.5
+                    })
+                    .sum::<f32>()
+                    * 0.03
+            })
+            .collect()
+    }
+
+    /// e·H·eᵀ over all rows, as a share of w·H·wᵀ.
+    fn output_error(w: &[f32], y: &[f32], h: &[f32], n: usize) -> f64 {
+        let form = |v: &dyn Fn(usize) -> f32| {
+            w.chunks_exact(n)
+                .enumerate()
+                .map(|(r, _)| {
+                    let row: Vec<f64> = (0..n).map(|i| f64::from(v(r * n + i))).collect();
+                    (0..n).map(|i| (0..n).map(|j| row[i] * f64::from(h[i * n + j]) * row[j]).sum::<f64>()).sum::<f64>()
+                })
+                .sum::<f64>()
+        };
+        form(&|i| w[i] - y[i]) / form(&|i| w[i])
+    }
+
+    #[test]
+    fn carried_equals_plain_when_inputs_are_independent() {
+        let n = 2 * BLOCK;
+        let w = weights(4 * n);
+        let diag: Vec<f32> = (0..n).map(|i| 1.0 + (i % 7) as f32).collect();
+        let mut h = vec![0.0f32; n * n];
+        for i in 0..n {
+            h[i * n + i] = diag[i];
+        }
+        let f = crate::quant::pooled::Factor::new(&h, n);
+        for book in [Book::Iq2S, Book::Iq2Xxs, Book::Iq1S] {
+            let (mut plain, mut carried) = (vec![0u8; w.len() / BLOCK * book.block_bytes()], vec![0u8; w.len() / BLOCK * book.block_bytes()]);
+            for (row, out) in w.chunks_exact(n).zip(plain.chunks_exact_mut(n / BLOCK * book.block_bytes())) {
+                encode_row(book, row, &diag, out);
+            }
+            let back = encode_carried(book, &w, &f, &mut carried);
+            assert!(plain == carried, "{book:?}: bytes differ");
+            let mut y = vec![0.0; n];
+            decode_row(book, &carried[..n / BLOCK * book.block_bytes()], &mut y);
+            assert_eq!(&back[..n], &y[..], "{book:?}: returned weights are not what an engine reads");
+        }
+    }
+
+    #[test]
+    fn carried_lowers_output_error_when_inputs_move_together() {
+        let n = 2 * BLOCK;
+        let w = weights(8 * n);
+        let h = moving_together(n, 0.9);
+        let f = crate::quant::pooled::Factor::new(&h, n);
+        let heat: Vec<f32> = (0..n).map(|i| h[i * n + i]).collect();
+        for book in [Book::Iq2S, Book::Iq2Xxs, Book::Iq1S] {
+            let bytes = n / BLOCK * book.block_bytes();
+            let mut plain = vec![0u8; w.len() / BLOCK * book.block_bytes()];
+            let mut alone = vec![0.0f32; w.len()];
+            for ((row, out), y) in w.chunks_exact(n).zip(plain.chunks_exact_mut(bytes)).zip(alone.chunks_exact_mut(n)) {
+                encode_row(book, row, &heat, out);
+                decode_row(book, out, y);
+            }
+            let mut carried = vec![0u8; plain.len()];
+            let back = encode_carried(book, &w, &f, &mut carried);
+            let mut y = vec![0.0f32; w.len()];
+            for (d, y) in carried.chunks_exact(bytes).zip(y.chunks_exact_mut(n)) {
+                decode_row(book, d, y);
+            }
+            assert_eq!(back, y, "{book:?}: returned weights are not what an engine reads");
+            let (before, after) = (output_error(&w, &alone, &h, n), output_error(&w, &back, &h, n));
+            assert!(after < 0.85 * before, "{book:?}: carried {after:.4} vs plain {before:.4}");
+        }
     }
 }

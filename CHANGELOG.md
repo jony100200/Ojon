@@ -39,6 +39,11 @@ All notable changes to Ojon. Dates are release dates; sizes and scores in exampl
   file at a time (download, use, delete), writes an unpacked trial file to test early, and packs the finished model.
   Ships the shared-picture codebook encoder: 8 weights are rounded together against the layer's input statistics
   onto the standard IQ1_S / IQ2_XXS / IQ2_S grids, so files stay standard GGUF with exact decode.
+- **Codebook rounding that carries its error** (`codebook::encode_carried`): IQ1_S / IQ2_XXS / IQ2_S rounding that knows
+  how a layer's inputs move together (H = U·D·Uᵀ). The error of each eight weights is carried into the weights after
+  them, so the layer's output error is what gets lowered. On inputs that move together (tests) the output error
+  falls from 0.054 to 0.024 (IQ2_S), 0.109 to 0.033 (IQ2_XXS) and 0.164 to 0.078 (IQ1_S). With independent inputs it
+  gives the same bytes as the plain encoder. Rows are now chosen at the unit as stored (f16).
 - **Mixed quant is honest about results**: a build that was not quality-tested is not marked accepted, a missing
   output file is an error, and a warning appears when free disk space cannot be read.
 - **Packed codec proven**: a plain, slow reference for half floats and bit packing; tests check every one of the
