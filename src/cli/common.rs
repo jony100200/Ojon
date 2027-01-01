@@ -107,9 +107,6 @@ Commands:
   ojon diffusion-parity --workflow <api-workflow.json> --reference-name <reference.gguf|safetensors> --candidate-name <candidate.gguf> [--node-id ID] [--server http://127.0.0.1:8188] [--receipt receipt.json] [--python python] [--min-psnr 30] [--pixel-tolerance N] [--timeout S] --confirm   Measured image parity: same fixed-seed ComfyUI workflow with reference and candidate weights, PSNR-gated
   ojon minimax-video-test-plan <safetensors-file|OrbitQuant-release-dir> <ComfyUI-api-workflow.json> <new-video.mp4> <new-receipt.json> [--runtime safetensors|orbitquant] [--server http://127.0.0.1:8188] [--ffprobe path]
   ojon minimax-video-test-run  <safetensors-file|OrbitQuant-release-dir> <ComfyUI-api-workflow.json> <new-video.mp4> <new-receipt.json> [same options] --confirm
-  ojon checkpoint-merge-search <search.json>   Bounded read-only recipe optimization
-  ojon checkpoint-merge-plan <recipe.json> <output.safetensors>   Read-only merge preflight
-  ojon checkpoint-merge-run  <recipe.json> <output.safetensors> --confirm
   ojon checkpoint-compat <left.safetensors> <right.safetensors>   Read-only structural comparison
   ojon video-delta-probe <activation.json>   CPU numerical reference, read-only
   ojon w4a8-calibrate <original.safetensors> <trace.json> --max-l2 FLOAT [--refine-grid] [--profile h3|wan]
@@ -132,8 +129,6 @@ Commands:
   ojon weight-patch-run  <original-HF-folder> <ojon.weight_patch.v1.json> <new-folder> [--link-unchanged] --confirm   Stream the delta into a NEW checkpoint (row-bounded memory); writes per-tensor before/after hashes and exact rollback bytes
   ojon weight-patch-verify <patched-folder>   Re-hash every output file and patched tensor against the receipt
   ojon weight-patch-rollback <patched-folder> <new-folder> --confirm   Restore the original tensors from the rollback file and prove each hash matches
-  ojon lora-merge-plan <original-F16-GGUF> <adapter.gguf|peft-dir> <merged.gguf> [--scale 1.0] [--hf-base <hf-folder>] [--task-suite tasks.json] [--export-tool path] [--convert-script path] [--python python] [--json]   Plan LoRA-then-quant step one: merge through llama-export-lora; writes nothing
-  ojon lora-merge-run  <original-F16-GGUF> <adapter.gguf|peft-dir> <merged.gguf> [same options] --confirm   Writes merged GGUF (+ converted adapter for a PEFT folder) and a receipt naming the task-suite gate and the auto-quant step
   ojon ocr-parity-plan <original.gguf> <candidate.gguf> [...] --mmproj proj.gguf --pages pages.jsonl [--mmproj-candidate proj.gguf] [--prompt text] [--tokens 512] [--ngl 99] [--device Vulkan0] [--max-cer-delta 0.02] [--tool llama-mtmd-cli] [--out-dir dir] [--json]   Plan the OCR gate: every model reads every page through llama-mtmd-cli
   ojon ocr-parity-run  <original.gguf> <candidate.gguf> [...] --mmproj proj.gguf --pages pages.jsonl [same options] --confirm   Character error rate per model vs the manifest texts; candidate-minus-original delta gated (scripts/make_ocr_pages.py renders test pages)
   ojon whisper-quant-plan <whisper-ggml.bin> <output-dir> [--formats q8_0,q5_0,q4_0] [--tool whisper-quantize] [--json]   Plan whisper.cpp quantization (q8_0 q5_0 q4_0 q5_1 q4_1); writes nothing

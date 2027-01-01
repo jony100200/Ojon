@@ -354,7 +354,7 @@ fn f16_f32(h: u16) -> f32 {
         sign | ((((exp as i32) - 15 + 127) as u32) << 23) | (frac << 13)
     })
 }
-pub(crate) fn f32_f16(v: f32) -> u16 {
+pub fn f32_f16(v: f32) -> u16 {
     let u = v.to_bits();
     let sign = ((u >> 16) & 0x8000) as u16;
     let e = ((u >> 23) & 255) as i32 - 127 + 15;
@@ -384,7 +384,7 @@ pub(crate) fn f32_f16(v: f32) -> u16 {
     }
     sign | ((e as u16) << 10) | ((mant >> 13) as u16)
 }
-pub(crate) fn decode_float(buf: &[u8], dtype: &str) -> io::Result<f32> {
+pub fn decode_float(buf: &[u8], dtype: &str) -> io::Result<f32> {
     let v = match dtype {
         "F32" => f32::from_le_bytes(buf.try_into().map_err(|_| bad("invalid f32"))?),
         "F16" => f16_f32(u16::from_le_bytes(

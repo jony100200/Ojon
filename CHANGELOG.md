@@ -49,6 +49,9 @@ All notable changes to Ojon. Dates are release dates; sizes and scores in exampl
 - **Packed codec proven**: a plain, slow reference for half floats and bit packing; tests check every one of the
   65,536 halves, rounding boundaries, millions of random floats (and, on request, all 2^32 floats) and every code
   width from 1 to 8 against the fast code.
+### Changed
+- Ojon does two things: makes models smaller and removes censorship. Checkpoint and LoRA merging, and the
+  LoRA trainer backend, are no longer part of Ojon.
 ### Experimental
 - Output-aware alignment before rounding (`ojon_ldlq --cross`). Not recommended yet: the layer-by-layer version is still to come.
 ### Since 0.3.0 (already on main)

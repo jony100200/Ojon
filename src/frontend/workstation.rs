@@ -3998,14 +3998,12 @@ impl Workstation {
                                     BackendId::LlamaEmbedding => "Embedding / reranker parity",
                                     BackendId::LlamaImatrix => "GGUF calibration",
                                     BackendId::HfConverter => "HF to GGUF script",
-                                    BackendId::LlamaFactory => "LoRA / QLoRA trainer",
                                     BackendId::StableDiffusionCpp => "Image diffusion",
                                     BackendId::WhisperCpp => "Speech / Whisper",
                                     BackendId::IntelAutoRound => "Intel AutoRound (XPU)",
                                     BackendId::IntelSyclCli => "Intel SYCL / oneAPI",
                                     BackendId::LlamaCvectorGenerator => "llama.cpp control-vector generator",
                                     BackendId::WhisperQuantize => "Speech / whisper quantize",
-                                    BackendId::LlamaExportLora => "LoRA merge (export-lora)",
                                 };
                                 details.horizontal(22.0, |row| {
                                     row.label(&format!("{}:", label));

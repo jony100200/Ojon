@@ -33,14 +33,12 @@ pub enum BackendId {
     LlamaEmbedding,
     LlamaImatrix,
     HfConverter,
-    LlamaFactory,
     StableDiffusionCpp,
     WhisperCpp,
     LlamaCvectorGenerator,
     IntelAutoRound,
     IntelSyclCli,
     WhisperQuantize,
-    LlamaExportLora,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -54,7 +52,7 @@ pub struct BackendSpec {
     pub role: &'static str,
 }
 
-const SPECS: [BackendSpec; 17] = [
+const SPECS: [BackendSpec; 15] = [
     BackendSpec {
         id: BackendId::LlamaQuantize,
         name: "llama.cpp quantizer",
@@ -137,15 +135,6 @@ const SPECS: [BackendSpec; 17] = [
         role: "Hugging Face model folder -> intermediate GGUF (requires Python and converter dependencies)",
     },
     BackendSpec {
-        id: BackendId::LlamaFactory,
-        name: "LLaMA-Factory LoRA/QLoRA trainer",
-        executable_names: &["llamafactory-cli", "llamafactory-cli.exe", "llamafactory-cli.cmd"],
-        override_env: "OJON_LLAMAFAC_CLI",
-        website: "https://github.com/hiyouga/LlamaFactory",
-        integration: Integration::Wired,
-        role: "Optional local LLM/VLM LoRA or QLoRA supervised fine-tuning using user-supplied YAML",
-    },
-    BackendSpec {
         id: BackendId::StableDiffusionCpp,
         name: "stable-diffusion.cpp",
         executable_names: &["sd-cli", "sd-cli.exe"],
@@ -198,15 +187,6 @@ const SPECS: [BackendSpec; 17] = [
         website: "https://github.com/ggml-org/whisper.cpp",
         integration: Integration::Wired,
         role: "whisper.cpp GGML .bin quantization: q8_0 / q5_0 / q4_0 (q5_1, q4_1) via `whisper-quantize <in.bin> <out.bin> <type>`",
-    },
-    BackendSpec {
-        id: BackendId::LlamaExportLora,
-        name: "llama.cpp LoRA merger",
-        executable_names: &["llama-export-lora", "llama-export-lora.exe"],
-        override_env: "OJON_LLAMA_EXPORT_LORA",
-        website: "https://github.com/ggml-org/llama.cpp",
-        integration: Integration::Wired,
-        role: "merge a LoRA adapter into an F16/BF16/F32 GGUF original (`llama-export-lora -m base --lora adapter -o merged`); output tensors are F16",
     },
 ];
 

@@ -161,7 +161,7 @@ fn selected(req: &Request, name: &str, t: &TensorLoc) -> bool {
         && check_shape(t.shape[0], t.shape[1], req.bits).is_ok()
 }
 
-pub(crate) fn read_metadata(path: &Path) -> io::Result<Map<String, Value>> {
+pub fn read_metadata(path: &Path) -> io::Result<Map<String, Value>> {
     let mut f = File::open(path)?;
     let mut len = [0u8; 8];
     f.read_exact(&mut len)?;

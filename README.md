@@ -55,7 +55,6 @@ Trellis and conditional-memory reference codecs are experimental library compone
 | **Inspect and compare** | Check model structure, preview conversion, measure results using compatible backends. |
 | **Edit weights** | Apply supported weight patches to a separate checkpoint, with verification and rollback. |
 | **Uncensor** | Evaluate behavior changes in supported GGUF editing workflows against the original. |
-| **Merge** | Combine compatible floating-point safetensors checkpoints using a reusable merge recipe. |
 | **Resume and organize** | Resume supported interrupted jobs; find models and review job history in the desktop app. |
 
 ## Choose the size that works for you
@@ -130,7 +129,6 @@ cargo build --release --locked --features gui --bins
 | [GGUF quality goals](USER_GUIDE.md#automatic-quantization) | Select safest, balanced or smallest; reuse measured family recipes. |
 | [Image/video W4A8 and W6A8](USER_GUIDE.md#image-and-video-quantization) | Choose a compatible native weight format. |
 | [Adaptive direct recompression](USER_GUIDE.md#choose-precision-automatically) | Select precision against an explicit weight-error budget. |
-| [Merge checkpoints](USER_GUIDE.md#merge-checkpoints) | Save and apply a compatible floating-point merge recipe. |
 | [Uncensor workflow](USER_GUIDE.md#uncensor-workflow) | Compare candidate model behavior and retain a qualifying result. |
 
 A recipe records choices for a compatible model. It is not a model download. The RelayVSR map is ready to use through the CLI; a unified desktop recipe browser is a future improvement.

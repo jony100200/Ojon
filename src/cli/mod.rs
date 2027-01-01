@@ -1,7 +1,6 @@
 //! Ojon CLI dispatch router and domain submodules.
 
 pub mod audio;
-pub mod lora;
 pub mod patch;
 pub mod ocr;
 pub mod kld;
@@ -16,7 +15,6 @@ pub mod quant;
 pub mod three_d;
 pub mod uncensor;
 pub mod w4a8;
-pub mod checkpoint_merge;
 
 use std::env;
 use std::ffi::OsString;
@@ -57,13 +55,7 @@ pub fn run() -> io::Result<()> {
     if patch::handle(cmd, &mut args)? {
         return Ok(());
     }
-    if lora::handle(cmd, &mut args)? {
-        return Ok(());
-    }
     if gguf_tools::handle(cmd, &mut args)? {
-        return Ok(());
-    }
-    if checkpoint_merge::handle(cmd, &mut args)? {
         return Ok(());
     }
     if w4a8::handle(cmd, &mut args)? {

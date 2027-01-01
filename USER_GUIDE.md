@@ -2,7 +2,7 @@
 
 Ojon helps you make compatible AI models smaller, reuse compression recipes, compare results and edit supported model weights. Use the Windows desktop app, CLI or an agent that reads plans and receipts.
 
-[Quick start](#install) · [Choose a compression goal](#choose-a-compression-goal) · [GGUF](#automatic-quantization) · [Image and video](#image-and-video-quantization) · [Recipes](recipes/README.md) · [Weight editing](#apply-a-weight-delta-then-compress) · [Compare](#hardware-and-quality-checks) · [Uncensor](#uncensor-workflow) · [Merge](#merge-checkpoints)
+[Quick start](#install) · [Choose a compression goal](#choose-a-compression-goal) · [GGUF](#automatic-quantization) · [Image and video](#image-and-video-quantization) · [Recipes](recipes/README.md) · [Weight editing](#apply-a-weight-delta-then-compress) · [Compare](#hardware-and-quality-checks) · [Uncensor](#uncensor-workflow)
 
 Start with the model you already have. If full precision cannot fit your machine, compare the smaller candidate against your working quantized model rather than assuming the full-precision original must be run.
 
@@ -228,7 +228,7 @@ ojon w4a8-plan original.safetensors output-w6a8.safetensors --bits 6
 ojon w4a8-run original.safetensors output-w6a8.safetensors --bits 6 --confirm
 ```
 
-Use `checkpoint-compat LEFT RIGHT` to compare safetensors headers before considering a merge. For mixed precision, pass `--precision-map FILE.json` to both the plan and run commands. Exact tensor names map to `w4a8`, `w6a8`, `bf16` (preserve a BF16 source) or `source`. The streaming writer no longer requires the whole selected matrix in memory. The receipt's weight error is not a visual-quality guarantee.
+Use `checkpoint-compat LEFT RIGHT` to compare safetensors headers before comparing or swapping tensors. For mixed precision, pass `--precision-map FILE.json` to both the plan and run commands. Exact tensor names map to `w4a8`, `w6a8`, `bf16` (preserve a BF16 source) or `source`. The streaming writer no longer requires the whole selected matrix in memory. The receipt's weight error is not a visual-quality guarantee.
 
 Use `--layers` for a compatible subset of linear-layer names and `--threads` to limit worker threads. The default layer policy targets MiniMax H3 attention/MLP projection layers. The Rust writer produces comfy-kitchen-compatible packed safetensors; it does not automatically package the encoder or VAE. Actual inference speed and image quality depend on the target GPU and loader. A W4A8 checkpoint and a Q4 GGUF use different quantization formats and must not be treated as interchangeable.
 
@@ -285,47 +285,6 @@ ojon uncensor-auto-run model-f16.gguf output/ --refusal-suite data/refusal-probe
 ```
 
 Choose an existing output directory and review the plan, required tools and options. Compare accepted or rejected candidates against the baseline on your own representative tasks. Successful compression does not imply a successful behavioral edit.
-
-## Merge checkpoints
-
-Use original single-file BF16, F16 or F32 safetensors with matching tensor names, shapes and dtypes. Check structural compatibility first:
-
-```bash
-ojon checkpoint-compat model-a.safetensors model-b.safetensors
-```
-
-Create `merge.json`:
-
-```json
-{
-  "method": "linear",
-  "anchor": "model-a.safetensors",
-  "donors": [{"path": "model-b.safetensors", "weight": 0.25}]
-}
-```
-
-Paths inside the recipe are relative to the recipe file. Run:
-
-```bash
-ojon checkpoint-merge-plan merge.json merged.safetensors
-ojon checkpoint-merge-run merge.json merged.safetensors --confirm
-```
-
-| Method | Choose when | Options |
-| --- | --- | --- |
-| linear | Weighted average of related models | Nonnegative donor weights totaling at most 1 |
-| delta | Transfer differences from a known common base | `base`, signed donor weights |
-| slerp | Interpolate two checkpoints geometrically | One donor, weight 0–1 |
-| ties | Resolve conflicting base-relative changes | `base`, nonnegative weights, `density` 0–1, `scale` 0–4 |
-| spectral | Experiment with low-rank delta filtering | `base`, `rank` 1–64, `oversample` 0–16, `residual_scale` 0–1, `seed` |
-
-Up to eight donors are supported (one for SLERP). The optional `tensor_weights` object maps exact tensor names to arrays of donor coefficients. Spectral residual retention of 1 gives ordinary delta merging. TIES uses per-tensor trimming. Matching shapes do not establish compatible model lineage or conditioning. The output retains source dtype and must be tested separately. Quantized and sharded inputs are not supported by this merge command.
-
-### Search merge recipes (experimental)
-
-Use `ojon checkpoint-merge-search search.json` to rank a small grid of recipes against supplied linear-output targets without writing candidate models. The specification uses schema `ojon.merge_search.v1`, a `provenance` description, a `recipe` object as above without tensor overrides, a `weight_grid` array of donor-weight arrays, and explicit limits `max_candidates` (up to 32), `max_scan_bytes`, `max_macs`, `max_fit_l2` and `max_holdout_l2`. Its `targets` object maps exact matrix names to `samples` arrays, each with `split` ("fit" or "holdout"), `group`, `input` and `expected` output vector. Every target needs both splits. Optional grids include `rank_grid` and `residual_grid` for spectral recipes, or `density_grid` and `scale_grid` for TIES.
-
-Only the fit winner is considered for recommendation, and it must pass the holdout check. Save a non-null `recommended_recipe` as a separate JSON file, then use the merge plan and run commands. Untraced tensors are preserved. These scores do not establish generation quality.
 
 ## Specialized workflows
 

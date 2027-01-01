@@ -11,11 +11,7 @@ pub mod mtp;
 pub mod model_build;
 pub mod whisper;
 pub mod three_d;
-pub mod lora_merge;
 pub mod weight_patch;
-pub mod checkpoint_merge;
-mod merge_math;
-mod spectral_merge;
 pub mod orbitquant;
 pub mod comfy_checkpoint;
 
