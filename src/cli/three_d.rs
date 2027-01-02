@@ -6,9 +6,12 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const HELP: &str = "3d-plan|3d-quant <source.safetensors | dir> <output dir> --quant Q4_K_M|Q5_K|Q6_K [--threads N] [--keep-blocks 0,29] [--keep-kinds mlp.mlp.2,to_kv] [--only-blocks 7] [--tag -name] [--prefix model.img2shape_512] [--name stem] [--confirm]";
+const HELP: &str = "3d-plan|3d-quant <source.safetensors | dir> <output dir> --quant Q4_K_M|Q5_K|Q6_K [--threads N] [--keep-blocks 0,29] [--keep-kinds mlp.mlp.2,to_kv] [--only-blocks 7] [--tag -name] [--prefix model.img2shape_512] [--name stem] [--recipe family.json] [--confirm]";
 
 pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<bool> {
+    if cmd == "3d-recipe" {
+        return recipe_cmd(args).map(|_| true);
+    }
     if cmd == "3d-probe" {
         return probe_cmd(args).map(|()| true);
     }
@@ -29,6 +32,7 @@ pub fn handle(cmd: &str, mut args: impl Iterator<Item = OsString>) -> io::Result
             Some("--prefix") => ov.prefix = text(&mut args, "tensor name prefix")?,
             Some("--name") => ov.name = Some(text(&mut args, "output file stem")?),
             Some("--tag") => ov.tag = text(&mut args, "file name tag")?,
+            Some("--recipe") => ov.recipe = Some(ojon_backend::models::three_d_recipe::Recipe::load(Path::new(&text(&mut args, "recipe path")?))?),
             Some("--confirm") => confirm = true,
             _ => return Err(invalid(format!("unknown option {}; usage: {HELP}", opt.to_string_lossy()))),
         }
@@ -115,6 +119,35 @@ fn probe_cmd(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     match out {
         Some(p) => std::fs::write(p, text)?,
         None => println!("{text}"),
+    }
+    Ok(())
+}
+
+const RECIPE_HELP: &str = "3d-recipe draft <probe-report.json> --family NAME [--default Q5_K] [--ratio 1.15] [--out recipe.json]";
+
+/// `3d-recipe draft`: a first per-family recipe from a `3d-probe` report.
+fn recipe_cmd(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    if args.next().and_then(|a| a.into_string().ok()).as_deref() != Some("draft") {
+        return Err(invalid(format!("usage: {RECIPE_HELP}")));
+    }
+    let probe = PathBuf::from(args.next().ok_or_else(|| invalid(format!("usage: {RECIPE_HELP}")))?);
+    let (mut family, mut default, mut ratio, mut out) = (None, "Q5_K".to_string(), 1.15f64, None);
+    while let Some(a) = args.next() {
+        match a.to_str() {
+            Some("--family") => family = Some(text(&mut args, "family name")?),
+            Some("--default") => default = text(&mut args, "default quant")?,
+            Some("--ratio") => ratio = text(&mut args, "ratio")?.parse().map_err(|_| invalid("--ratio must be a number"))?,
+            Some("--out") => out = Some(PathBuf::from(text(&mut args, "output path")?)),
+            _ => return Err(invalid(format!("usage: {RECIPE_HELP}"))),
+        }
+    }
+    let family = family.ok_or_else(|| invalid("--family is required"))?;
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&probe)?).map_err(|e| invalid(format!("{}: {e}", probe.display())))?;
+    let recipe = ojon_backend::models::three_d_recipe::draft(&report, &family, &default, ratio)?;
+    let json = serde_json::to_string_pretty(&recipe).map_err(|e| invalid(e.to_string()))?;
+    match out {
+        Some(p) => std::fs::write(&p, json + "\n")?,
+        None => println!("{json}"),
     }
     Ok(())
 }

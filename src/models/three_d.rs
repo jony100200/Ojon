@@ -122,6 +122,8 @@ pub struct Overrides {
     pub prefix: String,
     /// Replaces the source file stem in the output name.
     pub name: Option<String>,
+    /// Per-family recipe (`3d-recipe`): replaces the built-in Q4_K_M rule for block linears.
+    pub recipe: Option<super::three_d_recipe::Recipe>,
 }
 
 fn decide(t: &SrcTensor, plan: &ThreeDPlan, blocks: usize) -> io::Result<Fate> {
@@ -130,7 +132,19 @@ fn decide(t: &SrcTensor, plan: &ThreeDPlan, blocks: usize) -> io::Result<Fate> {
     if t.dtype == "I8" && (t.shape.len() != 2 || t.scale.is_none() || block_linear(&t.name).is_none()) {
         return Err(bad(format!("int8 tensor {} is not a recognised block linear", t.name)));
     }
-    let Some((index, tail)) = block_linear(&t.name) else { return Ok(keep) };
+    let Some((index, tail)) = block_linear(&t.name) else {
+        // Outside the built-in block linears, a recipe may opt a 2D float weight in by naming it in a
+        // rule (Pixal3D's cross_attn.proj_linear). The engine must load that tensor type: the gate decides.
+        let opted = plan.overrides.recipe.as_ref().filter(|r| r.rules.iter().any(|x| super::three_d_recipe::glob(&x.pattern, &t.name)));
+        if let (Some(r), Some(block)) = (opted, block_index(&t.name)) {
+            if t.dtype != "I8" && t.shape.len() == 2 && (t.shape[1] as usize).is_multiple_of(QK_K) {
+                if let super::three_d_recipe::Choice::Quant(k) = r.choose(&t.name, block) {
+                    return Ok(Fate::Quant(k));
+                }
+            }
+        }
+        return Ok(keep);
+    };
     let o = &plan.overrides;
     if t.dtype == "I8" && (o.keep_blocks.contains(&index) || o.keep_kinds.iter().any(|k| tail.ends_with(k.as_str()))) {
         return Err(bad("keep overrides cannot apply to int8 sources (no source precision to keep)"));
@@ -140,6 +154,15 @@ fn decide(t: &SrcTensor, plan: &ThreeDPlan, blocks: usize) -> io::Result<Fate> {
     }
     if t.shape.len() != 2 || !(t.shape[1] as usize).is_multiple_of(QK_K) {
         return Ok(keep);
+    }
+    if let Some(r) = &o.recipe {
+        return match r.choose(&t.name, index) {
+            super::three_d_recipe::Choice::Keep if t.dtype == "I8" => {
+                Err(bad(format!("recipe keeps {} but an int8 source has no precision to keep", t.name)))
+            }
+            super::three_d_recipe::Choice::Keep => Ok(keep),
+            super::three_d_recipe::Choice::Quant(k) => Ok(Fate::Quant(k)),
+        };
     }
     let sensitive = tail.ends_with("mlp.mlp.2") || tail.ends_with("to_kv");
     Ok(Fate::Quant(match quant {
@@ -227,6 +250,10 @@ pub(crate) fn read_header(path: &Path, prefix: &str) -> io::Result<Vec<SrcTensor
         return Err(bad("no tensors found (check --prefix)"));
     }
     Ok(tensors)
+}
+
+fn block_index(name: &str) -> Option<usize> {
+    name.strip_prefix("blocks.")?.split('.').next()?.parse().ok()
 }
 
 fn block_count(tensors: &[SrcTensor]) -> usize {
